@@ -256,6 +256,17 @@ export interface UserFieldWorkspace {
   farmers: Farmer[];
   visits: FarmerVisit[];
   expenses: FieldExpense[];
+  /** Records from this time on are loaded; older ones come from /api/me/older. */
+  loadedSince?: string;
+  hasOlder?: boolean;
   users?: UserAccount[];
   sheetWebhookConfig?: SheetWebhookConfig;
+}
+
+export interface OlderRecords {
+  shifts: DayShiftRecord[];
+  visits: FarmerVisit[];
+  expenses: FieldExpense[];
+  loadedSince: string;
+  hasOlder: boolean;
 }

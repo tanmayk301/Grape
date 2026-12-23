@@ -63,7 +63,7 @@ interface OverviewViewProps {
   ) => Promise<void>;
   onLoadPhoto?: (photoId: string) => Promise<string | null>;
   onSaveSheetWebhookUrl: (appsScriptUrl: string) => Promise<void>;
-  onSyncSheetNow: (appsScriptUrl: string) => Promise<void>;
+  onSyncSheetNow: (appsScriptUrl: string, full?: boolean) => Promise<void>;
   onNavigateTab: (tab: AppTab) => void;
   onLogVisitForFarmer: (farmerId?: string) => void;
   onPunchOutVisit: (visitId: string) => Promise<void>;

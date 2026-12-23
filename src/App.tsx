@@ -8,6 +8,7 @@ import type {
   FieldOfficerProfile,
   GeneratedCredential,
   LatLng,
+  OlderRecords,
   PlotVisitSnapshot,
   SheetWebhookConfig,
   SoilType,
@@ -22,6 +23,7 @@ import {
   clearPersistedSession,
   dismissNeedsAttentionItem,
   enqueueOfflineAction,
+  keepUnsentWork,
   loadNeedsAttention,
   loadOfflineQueue,
   loadPersistedSession,
@@ -75,6 +77,17 @@ async function safeParseJson<T>(res: Response): Promise<T | null> {
   } catch {
     return null;
   }
+}
+
+function withShift(shifts: DayShiftRecord[], shift: DayShiftRecord): DayShiftRecord[] {
+  return [shift, ...shifts.filter((s) => s.id !== shift.id)].sort((a, b) =>
+    b.startTime.localeCompare(a.startTime)
+  );
+}
+
+function addOlder<T extends {id: string}>(current: T[], older: T[]): T[] {
+  const known = new Set(current.map((r) => r.id));
+  return [...current, ...older.filter((r) => !known.has(r.id))];
 }
 
 export default function App() {
@@ -173,6 +186,21 @@ export default function App() {
     []
   );
 
+  // Shows data from the server together with work that is still waiting to sync
+  const showFreshWorkspace = useCallback(
+    async (fresh: UserFieldWorkspace) => {
+      const uid = fresh.currentUser.id;
+      const [cached, queue] = await Promise.all([
+        loadWorkspaceCache(uid),
+        loadOfflineQueue(uid),
+      ]);
+      updateAndCacheWorkspace((prev) =>
+        keepUnsentWork(fresh, prev?.currentUser.id === uid ? prev : cached, queue)
+      );
+    },
+    [updateAndCacheWorkspace]
+  );
+
   const refreshQueueCounts = useCallback(async (uid: string) => {
     const [q, att] = await Promise.all([
       loadOfflineQueue(uid),
@@ -228,20 +256,13 @@ export default function App() {
         if (!data || !data.profile || !Array.isArray(data.farmers)) {
           throw new Error('Invalid workspace response');
         }
-        await saveWorkspaceCache(data.currentUser.id, data).catch((err) => {
-          setStorageError(
-            err instanceof Error
-              ? err.message
-              : 'Unable to cache workspace offline.'
-          );
-        });
+        await showFreshWorkspace(data);
         await savePersistedSession({
           token,
           user: data.currentUser,
           savedAt: new Date().toISOString(),
         }).catch(() => undefined);
         setCurrentUser(data.currentUser);
-        setWorkspace(data);
         setDbError(null);
         await refreshQueueCounts(data.currentUser.id);
       } catch (err) {
@@ -260,7 +281,13 @@ export default function App() {
         setLoading(false);
       }
     },
-    [authToken, currentUser?.id, clearActiveSessionOnly, refreshQueueCounts]
+    [
+      authToken,
+      currentUser?.id,
+      clearActiveSessionOnly,
+      refreshQueueCounts,
+      showFreshWorkspace,
+    ]
   );
 
   // Restore 7-day persisted session (works offline!) & check server status
@@ -375,6 +402,7 @@ export default function App() {
         await clearActiveSessionOnly();
         return;
       }
+      if (replay.syncedCount === 0) return;
       const res = await fetch('/api/me', {
         headers: {Authorization: `Bearer ${authToken}`},
       });
@@ -385,8 +413,7 @@ export default function App() {
       if (res.ok) {
         const fresh = await safeParseJson<UserFieldWorkspace>(res);
         if (fresh && fresh.profile && Array.isArray(fresh.farmers)) {
-          await saveWorkspaceCache(currentUser.id, fresh).catch(() => undefined);
-          setWorkspace(fresh);
+          await showFreshWorkspace(fresh);
         }
       }
     } catch {
@@ -395,7 +422,7 @@ export default function App() {
       syncInFlightRef.current = false;
       setSyncingOffline(false);
     }
-  }, [authToken, currentUser, clearActiveSessionOnly]);
+  }, [authToken, currentUser, clearActiveSessionOnly, showFreshWorkspace]);
 
   // Single-run replay whenever network returns or every 15s
   useEffect(() => {
@@ -411,6 +438,42 @@ export default function App() {
     }, 15000);
     return () => window.clearInterval(timer);
   }, [authToken, currentUser, browserOnline, handleSyncOfflineQueue]);
+
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderError, setOlderError] = useState<string | null>(null);
+  const loadedSince = workspace?.loadedSince;
+  const handleLoadOlder = useCallback(async () => {
+    if (!loadedSince) return;
+    setLoadingOlder(true);
+    setOlderError(null);
+    try {
+      const res = await fetch(`/api/me/older?before=${encodeURIComponent(loadedSince)}`, {
+        headers: authHeaders(false),
+      });
+      if (res.status === 401) {
+        await clearActiveSessionOnly();
+        return;
+      }
+      const older = await safeParseJson<OlderRecords>(res);
+      if (!res.ok || !older) throw new Error();
+      updateAndCacheWorkspace((prev) =>
+        prev
+          ? {
+              ...prev,
+              shifts: addOlder(prev.shifts, older.shifts),
+              visits: addOlder(prev.visits, older.visits),
+              expenses: addOlder(prev.expenses, older.expenses),
+              loadedSince: older.loadedSince,
+              hasOlder: older.hasOlder,
+            }
+          : prev
+      );
+    } catch {
+      setOlderError('Older records could not be loaded. Please check your network.');
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [loadedSince, authHeaders, clearActiveSessionOnly, updateAndCacheWorkspace]);
 
   // Lazy-load photo document from server only when user opens it (A2)
   const handleLoadPhoto = useCallback(
@@ -436,11 +499,19 @@ export default function App() {
     [authToken, clearActiveSessionOnly]
   );
 
+  // Records are sent directly only when nothing older is waiting, so the server
+  // always receives them in the order they were made.
+  const canSendDirectly = useCallback(async (): Promise<boolean> => {
+    if (!navigator.onLine || !authToken || !currentUser) return false;
+    return (await loadOfflineQueue(currentUser.id)).length === 0;
+  }, [authToken, currentUser]);
+
   const enqueueSafely = useCallback(
     async (userId: string, action: OfflineAction) => {
       try {
         const nextQ = await enqueueOfflineAction(userId, action);
         setPendingOfflineCount(nextQ.length);
+        void handleSyncOfflineQueue();
       } catch (err) {
         setStorageError(
           err instanceof Error
@@ -450,7 +521,7 @@ export default function App() {
         throw err;
       }
     },
-    []
+    [handleSyncOfflineQueue]
   );
 
   const handleStartDay = useCallback(
@@ -470,7 +541,7 @@ export default function App() {
         gpsLocation: payload.gpsLocation ?? null,
       };
 
-      if (navigator.onLine && authToken) {
+      if (await canSendDirectly()) {
         try {
           const res = await fetch('/api/me/shift/start', {
             method: 'POST',
@@ -482,20 +553,17 @@ export default function App() {
             throw new ApiValidationError('Session expired. Please sign in again.');
           }
           const data = await safeParseJson<{
-            shifts?: DayShiftRecord[];
-            otherActiveShifts?: UserFieldWorkspace['otherActiveShifts'];
+            shift?: DayShiftRecord;
             profile?: FieldOfficerProfile;
             error?: string;
           }>(res);
 
-          if (res.ok && data?.shifts && data?.profile) {
+          if (res.ok && data?.shift && data?.profile) {
             updateAndCacheWorkspace((prev) =>
               prev
                 ? {
                     ...prev,
-                    shifts: data.shifts!,
-                    otherActiveShifts:
-                      data.otherActiveShifts ?? prev.otherActiveShifts,
+                    shifts: withShift(prev.shifts, data.shift!),
                     profile: data.profile!,
                   }
                 : prev
@@ -544,7 +612,7 @@ export default function App() {
       });
     },
     [
-      authToken,
+      canSendDirectly,
       authHeaders,
       currentUser,
       clearActiveSessionOnly,
@@ -576,7 +644,7 @@ export default function App() {
         confirmedHighDistance: payload.confirmedHighDistance,
       };
 
-      if (navigator.onLine && authToken) {
+      if (await canSendDirectly()) {
         try {
           const res = await fetch('/api/me/shift/end', {
             method: 'POST',
@@ -588,20 +656,17 @@ export default function App() {
             throw new ApiValidationError('Session expired. Please sign in again.');
           }
           const data = await safeParseJson<{
-            shifts?: DayShiftRecord[];
-            otherActiveShifts?: UserFieldWorkspace['otherActiveShifts'];
+            shift?: DayShiftRecord;
             profile?: FieldOfficerProfile;
             error?: string;
           }>(res);
 
-          if (res.ok && data?.shifts && data?.profile) {
+          if (res.ok && data?.shift && data?.profile) {
             updateAndCacheWorkspace((prev) =>
               prev
                 ? {
                     ...prev,
-                    shifts: data.shifts!,
-                    otherActiveShifts:
-                      data.otherActiveShifts ?? prev.otherActiveShifts,
+                    shifts: withShift(prev.shifts, data.shift!),
                     profile: data.profile!,
                   }
                 : prev
@@ -647,7 +712,7 @@ export default function App() {
       });
     },
     [
-      authToken,
+      canSendDirectly,
       authHeaders,
       currentUser,
       workspace?.shifts,
@@ -675,20 +740,21 @@ export default function App() {
         throw new Error('Session expired. Please sign in again.');
       }
       const data = await safeParseJson<{
-        shifts?: DayShiftRecord[];
-        otherActiveShifts?: UserFieldWorkspace['otherActiveShifts'];
+        shift?: DayShiftRecord;
         error?: string;
       }>(res);
-      if (!res.ok || !data?.shifts) {
+      const shift = data?.shift;
+      if (!res.ok || !shift) {
         throw new Error(data?.error || 'Failed to update odometer reading.');
       }
       updateAndCacheWorkspace((prev) =>
         prev
           ? {
               ...prev,
-              shifts: data.shifts!,
-              otherActiveShifts:
-                data.otherActiveShifts ?? prev.otherActiveShifts,
+              shifts: withShift(prev.shifts, shift),
+              otherActiveShifts: prev.otherActiveShifts?.map((s) =>
+                s.id === shift.id ? {...s, startKm: shift.startKm} : s
+              ),
             }
           : prev
       );
@@ -723,7 +789,7 @@ export default function App() {
         plots: plotsWithIds,
       };
 
-      if (navigator.onLine && authToken) {
+      if (await canSendDirectly()) {
         try {
           const res = await fetch('/api/me/farmers', {
             method: 'POST',
@@ -776,7 +842,7 @@ export default function App() {
       return offlineFarmer;
     },
     [
-      authToken,
+      canSendDirectly,
       authHeaders,
       currentUser,
       clearActiveSessionOnly,
@@ -802,7 +868,7 @@ export default function App() {
           : undefined,
       };
 
-      if (navigator.onLine && authToken) {
+      if (await canSendDirectly()) {
         try {
           const res = await fetch(`/api/me/farmers/${farmerId}`, {
             method: 'PATCH',
@@ -870,7 +936,7 @@ export default function App() {
       });
     },
     [
-      authToken,
+      canSendDirectly,
       authHeaders,
       currentUser,
       clearActiveSessionOnly,
@@ -914,7 +980,7 @@ export default function App() {
         notes: payload.notes,
       };
 
-      if (navigator.onLine && authToken) {
+      if (await canSendDirectly()) {
         try {
           const res = await fetch('/api/me/visits', {
             method: 'POST',
@@ -928,16 +994,14 @@ export default function App() {
           const data = await safeParseJson<{
             visit?: FarmerVisit;
             farmer?: Farmer;
-            profile?: FieldOfficerProfile;
             error?: string;
           }>(res);
 
-          if (res.ok && data?.visit && data?.farmer && data?.profile) {
+          if (res.ok && data?.visit && data?.farmer) {
             updateAndCacheWorkspace((prev) =>
               prev
                 ? {
                     ...prev,
-                    profile: data.profile!,
                     visits: [data.visit!, ...prev.visits],
                     farmers: prev.farmers.map((f) =>
                       f.id === data.farmer!.id ? data.farmer! : f
@@ -989,7 +1053,7 @@ export default function App() {
       });
     },
     [
-      authToken,
+      canSendDirectly,
       authHeaders,
       currentUser,
       hasActiveShift,
@@ -1078,7 +1142,7 @@ export default function App() {
         plotsInspected: details?.plotsInspected,
       };
 
-      if (navigator.onLine && authToken) {
+      if (await canSendDirectly()) {
         try {
           const res = await fetch(`/api/me/visits/${visitId}/punch-out`, {
             method: 'PATCH',
@@ -1092,7 +1156,6 @@ export default function App() {
           const data = await safeParseJson<{
             visit?: FarmerVisit;
             farmer?: Farmer;
-            profile?: FieldOfficerProfile;
             error?: string;
           }>(res);
           if (res.ok && data?.visit) {
@@ -1100,7 +1163,6 @@ export default function App() {
               prev
                 ? {
                     ...prev,
-                    profile: data.profile || prev.profile,
                     visits: prev.visits.map((v) =>
                       v.id === data.visit!.id ? data.visit! : v
                     ),
@@ -1197,10 +1259,11 @@ export default function App() {
         }
       );
       setPendingOfflineCount(nextQ.length);
+      void handleSyncOfflineQueue();
       setActiveTab('overview');
     },
     [
-      authToken,
+      canSendDirectly,
       authHeaders,
       currentUser,
       clearActiveSessionOnly,
@@ -1234,7 +1297,7 @@ export default function App() {
         createdAt: nowIso,
       };
 
-      if (navigator.onLine && authToken) {
+      if (await canSendDirectly()) {
         try {
           const res = await fetch('/api/me/expenses', {
             method: 'POST',
@@ -1293,7 +1356,7 @@ export default function App() {
       });
     },
     [
-      authToken,
+      canSendDirectly,
       authHeaders,
       currentUser,
       clearActiveSessionOnly,
@@ -1306,7 +1369,7 @@ export default function App() {
     async (expenseId: string) => {
       if (!currentUser) return;
       let deletedOnServer = false;
-      if (navigator.onLine && authToken) {
+      if (await canSendDirectly()) {
         try {
           const res = await fetch(
             `/api/me/expenses/${encodeURIComponent(expenseId)}`,
@@ -1339,6 +1402,7 @@ export default function App() {
           new Date().toISOString()
         );
         setPendingOfflineCount(nextQ.length);
+        void handleSyncOfflineQueue();
       }
 
       updateAndCacheWorkspace((prev) =>
@@ -1350,7 +1414,14 @@ export default function App() {
           : prev
       );
     },
-    [authToken, authHeaders, currentUser, clearActiveSessionOnly, updateAndCacheWorkspace]
+    [
+      canSendDirectly,
+      authHeaders,
+      currentUser,
+      clearActiveSessionOnly,
+      updateAndCacheWorkspace,
+      handleSyncOfflineQueue,
+    ]
   );
 
   const handleExpenseDecision = useCallback(
@@ -1415,11 +1486,11 @@ export default function App() {
   );
 
   const handleSyncSheetNow = useCallback(
-    async (appsScriptUrl: string) => {
+    async (appsScriptUrl: string, full = false) => {
       const res = await fetch('/api/me/sheet-webhook/sync-all', {
         method: 'POST',
         headers: authHeaders(true),
-        body: JSON.stringify({appsScriptUrl}),
+        body: JSON.stringify({appsScriptUrl, full}),
       });
       if (res.status === 401) {
         await clearActiveSessionOnly();
@@ -1542,12 +1613,15 @@ export default function App() {
     [authHeaders, clearActiveSessionOnly, updateAndCacheWorkspace]
   );
 
-  const handleToggleUserActive = useCallback(
-    async (userId: string, active: boolean) => {
+  const handleUpdateUser = useCallback(
+    async (
+      userId: string,
+      changes: {active?: boolean; petrolRatePerKm?: number}
+    ) => {
       const res = await fetch(`/api/admin/users/${userId}`, {
         method: 'PATCH',
         headers: authHeaders(true),
-        body: JSON.stringify({active}),
+        body: JSON.stringify(changes),
       });
       if (res.status === 401) {
         await clearActiveSessionOnly();
@@ -1873,7 +1947,7 @@ export default function App() {
                 onSyncUsersFromSheet={handleSyncUsersFromSheet}
                 onCreateUser={handleCreateUser}
                 onResetPassword={handleResetPassword}
-                onToggleActive={handleToggleUserActive}
+                onUpdateUser={handleUpdateUser}
                 onDeleteUser={handleDeleteUser}
                 onClearOperationalData={handleClearOperationalData}
                 onShowCredentials={(credentials, title) =>
@@ -1881,6 +1955,25 @@ export default function App() {
                 }
               />
             )}
+
+            {['overview', 'visits', 'expenses'].includes(activeTab) &&
+              workspace.hasOlder && (
+                <div className="mt-6 text-center text-xs text-slate-600 space-y-2">
+                  <p>
+                    Showing records since {getIstDateString(workspace.loadedSince)}, and
+                    anything older that is still open.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={loadingOlder || !browserOnline}
+                    onClick={() => void handleLoadOlder()}
+                    className="px-4 py-2 min-h-[40px] rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700 cursor-pointer disabled:opacity-50"
+                  >
+                    {loadingOlder ? 'Loading...' : 'Load Older Records'}
+                  </button>
+                  {olderError && <p className="text-rose-700">{olderError}</p>}
+                </div>
+              )}
 
             <LogVisitModal
               open={logVisitOpen}

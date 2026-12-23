@@ -13,7 +13,7 @@ Because the app is not published yet, `capacitor.config.json` has one placeholde
 }
 ```
 
-Once you publish VitiForce in AI Studio / Cloud Run, copy your live `https://...` URL and paste it over `https://REPLACE_WITH_PUBLISHED_URL` inside **`capacitor.config.json`**. Commit that change before installing the APK on staff phones.
+Once you publish VitiForce in AI Studio / Cloud Run, copy your live `https://...` URL and paste it over `https://REPLACE_WITH_PUBLISHED_URL` inside **`capacitor.config.json`**. Commit that change before building. The build stops with an error while the placeholder is still there.
 
 ## 2. Create an Android signing key (do this once — keep it safe!)
 
@@ -59,8 +59,8 @@ Open your GitHub repository → **Settings → Secrets and variables → Actions
 
 ## 4. Build and download the APK
 
-1. Push your code to GitHub (or run **Actions → Build Signed Android APK → Run workflow**).
-2. GitHub uses its pre-installed Android SDK (no `setup-android` download), runs `npm install` (no `--legacy-peer-deps`), increments `versionCode` automatically using the GitHub run number, injects Camera / Photos / GPS / Network permissions, and signs `app-release.apk` with your key.
+1. In GitHub, open **Actions → Build Signed Android APK → Run workflow**. The build runs only when you start it.
+2. GitHub uses its pre-installed Android SDK (no `setup-android` download), runs `npm install` (no `--legacy-peer-deps`), increments `versionCode` automatically using the GitHub run number, injects Camera / Photos / GPS / Network permissions, signs `app-release.apk` with your key, and checks the signature.
 3. Under **Artifacts**, download **`VitiForce-release-apk-v<number>`** and unzip `app-release.apk`.
 
 ## 5. Offline behavior & permissions
