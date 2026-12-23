@@ -1,19 +1,19 @@
 export const GOOGLE_APPS_SCRIPT_CODE_GS = `/**
- * VitiForce — "Grape Monitoring" Google Sheet Auto-Sync & Live Map Script (Code.gs)
+ * VitiForce — Secure Google Sheet Sync & Live Map Script (Code.gs)
  *
- * HOW TO USE:
- * 1. Open your "Grape Monitoring" Google Sheet -> Extensions -> Apps Script.
- * 2. Paste this entire code into Code.gs.
- * 3. Click the "+" button next to Files -> HTML -> name it exactly: MapDialog
- *    (Paste the MapDialog.html code into MapDialog.html).
- * 4. Click Deploy -> New deployment -> Select type: Web app
- *    - Execute as: Me
- *    - Who has access: Anyone
- * 5. Copy the Web App URL (https://script.google.com/macros/s/.../exec)
- *    and paste it into the gear settings modal in the VitiForce app.
- *
- * NOTE: The "Users" tab is read-only from the app — manage Name, Phone Number,
- * Password, and Role directly inside Google Sheets and VitiForce will stay in sync.
+ * SECURITY SETUP (REQUIRED):
+ * 1. Open your Google Sheet -> Extensions -> Apps Script.
+ * 2. Paste this entire file into Code.gs.
+ * 3. Click "+" next to Files -> HTML -> name it exactly: MapDialog
+ *    and paste MapDialog.html into it.
+ * 4. Click Project Settings (gear icon) -> Script Properties -> Add script property:
+ *      Property: SHEET_SYNC_SECRET
+ *      Value:    <same secret stored in VitiForce server Secrets>
+ *    (Never paste this secret into Code.gs, URLs, or browser code.)
+ * 5. Deploy -> New deployment -> Web app:
+ *      - Execute as: Me
+ *      - Who has access: Anyone
+ *    Copy the URL (https://script.google.com/macros/s/.../exec) into VitiForce Admin settings.
  */
 
 const PHOTO_FOLDER_NAME = 'VitiForce_Photos';
@@ -36,10 +36,13 @@ const TAB_HEADERS = {
     'Distance (KM)',
     'Start Odometer Photo',
     'End Odometer Photo',
-    'Status'
+    'Status',
+    'Reading Flag'
   ],
   Farmers_Plots: [
+    'Record Key',
     'Farmer ID',
+    'Plot ID',
     'Farmer Name',
     'Mobile',
     'Village',
@@ -64,7 +67,9 @@ const TAB_HEADERS = {
     'GPS Lng'
   ],
   Plot_Visits: [
+    'Record Key',
     'Visit ID',
+    'Plot ID',
     'Officer Name',
     'Punch In Time',
     'Punch Out Time',
@@ -98,9 +103,13 @@ const TAB_HEADERS = {
     'Rate per KM',
     'Bill Photo Link',
     'Notes',
-    'Status'
+    'Status',
+    'Decision Reason',
+    'Decided By',
+    'Decided At'
   ],
   GPS_Route_Log: [
+    'Point ID',
     'Timestamp',
     'Officer Name',
     'Checkpoint Label',
@@ -109,13 +118,39 @@ const TAB_HEADERS = {
   ]
 };
 
+function jsonResponse(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+// Constant-time string comparison to avoid timing leaks on secret check
+function secretsMatch(provided, expected) {
+  const a = String(provided || '');
+  const b = String(expected || '');
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+// Neutralize spreadsheet formula injection for text starting with =, +, -, @, tab, CR
+function safeCell(val) {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'number' || typeof val === 'boolean') return val;
+  const s = String(val);
+  if (/^[=+\\-@\\t\\r]/.test(s)) {
+    return "'" + s;
+  }
+  return s;
+}
+
 function onOpen() {
   SpreadsheetApp.getUi()
-    .createMenu('🍇 VitiForce Monitoring')
+    .createMenu('VitiForce Monitoring')
     .addItem('Open Live Route & Plot Map', 'openMonitoringMap')
     .addItem('Initialize / Verify Sheet Tabs', 'ensureAllTabsAndHeaders')
-    .addSeparator()
-    .addItem('Clear Operational Data (Keep Headers & Users)', 'clearOperationalData')
     .addToUi();
 }
 
@@ -130,23 +165,33 @@ function findSheetCaseInsensitive(ss, targetName) {
   return null;
 }
 
-function ensureAllTabsAndHeaders() {
+function ensureSheet(tabName) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = findSheetCaseInsensitive(ss, tabName);
+  if (!sheet) {
+    sheet = ss.insertSheet(tabName);
+  }
+  const headers = TAB_HEADERS[tabName];
+  if (headers && sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    sheet.getRange(1, 1, 1, headers.length)
+      .setFontWeight('bold')
+      .setBackground('#ecfdf5')
+      .setFontColor('#065f46');
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function ensureAllTabsAndHeaders() {
   Object.keys(TAB_HEADERS).forEach(function(tabName) {
-    let sheet = findSheetCaseInsensitive(ss, tabName);
-    if (!sheet) {
-      sheet = ss.insertSheet(tabName);
-    }
-    const headers = TAB_HEADERS[tabName];
-    if (sheet.getLastRow() === 0) {
-      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
-      sheet.getRange(1, 1, 1, headers.length)
-        .setFontWeight('bold')
-        .setBackground('#ecfdf5')
-        .setFontColor('#065f46');
-      sheet.setFrozenRows(1);
-    }
+    ensureSheet(tabName);
   });
+}
+
+// Public GET exposes NO user data or sheet data ever
+function doGet() {
+  return jsonResponse({ ok: true });
 }
 
 function readUsersFromSheet() {
@@ -170,8 +215,6 @@ function readUsersFromSheet() {
   const phoneIdx = colIndex(['phone number', 'phone', 'mobile', 'mobile number', 'contact']);
   const pwIdx = colIndex(['password', 'passcode', 'pin']);
   const roleIdx = colIndex(['role', 'user role', 'access']);
-  const emailIdx = colIndex(['email', 'email address']);
-  const zoneIdx = colIndex(['zone', 'cluster', 'region']);
   const activeIdx = colIndex(['active', 'status']);
 
   const users = [];
@@ -181,248 +224,357 @@ function readUsersFromSheet() {
     const phone = String(phoneIdx !== -1 ? row[phoneIdx] : row[1] || '').trim();
     const password = String(pwIdx !== -1 ? row[pwIdx] : row[2] || '').trim();
     const roleRaw = String(roleIdx !== -1 ? row[roleIdx] : row[3] || '').trim();
-    const email = emailIdx !== -1 ? String(row[emailIdx] || '').trim() : '';
-    const zone = zoneIdx !== -1 ? String(row[zoneIdx] || '').trim() : '';
     const activeRaw = activeIdx !== -1 ? String(row[activeIdx] || '').trim().toLowerCase() : 'yes';
 
-    if (!name && !phone && !email) continue;
+    if (!name && !phone) continue;
     if (!password) continue;
-    if (activeRaw === 'no' || activeRaw === 'false' || activeRaw === 'inactive' || activeRaw === '0') continue;
 
     users.push({
-      name: name || phone || email,
+      name: name || phone,
       mobile: phone,
       password: password,
       role: roleRaw.toLowerCase().indexOf('admin') !== -1 ? 'Admin' : 'Field Executive',
-      email: email,
-      zone: zone || (roleRaw.toLowerCase().indexOf('admin') !== -1 ? 'All Zones' : 'Nashik Field Cluster')
+      active: activeRaw
     });
   }
   return users;
 }
 
-function doGet(e) {
-  try {
-    const params = (e && e.parameter) || {};
-    const action = String(params.action || 'users').toLowerCase();
-    if (action === 'users') {
-      const users = readUsersFromSheet();
-      return ContentService.createTextOutput(JSON.stringify({ ok: true, users: users, fetchedAt: new Date().toISOString() }))
-        .setMimeType(ContentService.MimeType.JSON);
-    }
-    return ContentService.createTextOutput(JSON.stringify({ ok: true, status: 'VitiForce Apps Script active' }))
-      .setMimeType(ContentService.MimeType.JSON);
-  } catch (err) {
-    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: String(err) }))
-      .setMimeType(ContentService.MimeType.JSON);
+// Uploads a photo to Drive ONCE and keeps it private (NOT public link)
+function savePrivatePhotoToDriveOnce(dataUrl, existingLink, fileNamePrefix, cacheMap, cacheKey) {
+  if (existingLink && typeof existingLink === 'string' && existingLink.indexOf('https://') === 0) {
+    return existingLink;
   }
-}
-
-function clearOperationalData() {
-  ensureAllTabsAndHeaders();
-  ['Shifts_Odometer', 'Farmers_Plots', 'Plot_Visits', 'Field_Expenses', 'GPS_Route_Log'].forEach(function(tabName) {
-    writeTableRows(tabName, []);
-  });
-  SpreadsheetApp.getUi().alert('All operational data has been cleared. Headers and the Users sheet were preserved.');
-}
-
-function saveDataUrlToDrive(dataUrl, fileNamePrefix) {
   if (!dataUrl || typeof dataUrl !== 'string') return '';
-  if (dataUrl.indexOf('http') === 0) return dataUrl;
+  if (dataUrl.indexOf('https://') === 0) return dataUrl;
+
   try {
-    const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
-    if (!match) return 'Photo Attached (Inline)';
+    const match = dataUrl.match(/^data:(image\\/(?:jpeg|jpg|png|webp));base64,(.+)$/);
+    if (!match) return '';
     const contentType = match[1];
     const base64Data = match[2];
     const folders = DriveApp.getFoldersByName(PHOTO_FOLDER_NAME);
     const folder = folders.hasNext() ? folders.next() : DriveApp.createFolder(PHOTO_FOLDER_NAME);
-    const ext = contentType.indexOf('png') !== -1 ? 'png' : 'jpg';
+    const ext = contentType.indexOf('png') !== -1 ? 'png' : contentType.indexOf('webp') !== -1 ? 'webp' : 'jpg';
+    const fileName = fileNamePrefix + '.' + ext;
+
+    // Reuse existing file with same key name if already created earlier
+    const existingFiles = folder.getFilesByName(fileName);
+    if (existingFiles.hasNext()) {
+      const url = existingFiles.next().getUrl();
+      cacheMap[cacheKey] = url;
+      return url;
+    }
+
     const blob = Utilities.newBlob(
       Utilities.base64Decode(base64Data),
       contentType,
-      fileNamePrefix + '_' + new Date().getTime() + '.' + ext
+      fileName
     );
     const file = folder.createFile(blob);
-    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
-    return file.getUrl();
+    // Keep Drive photo PRIVATE (owner / explicitly shared Google accounts only)
+    const url = file.getUrl();
+    cacheMap[cacheKey] = url;
+    return url;
   } catch (err) {
-    return 'Photo Logged';
+    return '';
   }
 }
 
-function writeTableRows(tabName, rows) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  let sheet = ss.getSheetByName(tabName);
+// Incremental upsert by key in column 1 (never clears or wipes the sheet)
+function upsertRowsByKey(tabName, incomingRows) {
+  if (!incomingRows || incomingRows.length === 0) return 0;
+  const sheet = ensureSheet(tabName);
   const headers = TAB_HEADERS[tabName];
-  if (!sheet) {
-    sheet = ss.insertSheet(tabName);
+  const lastRow = sheet.getLastRow();
+  const keyToRowNum = {};
+
+  if (lastRow >= 2) {
+    const keys = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+    for (let i = 0; i < keys.length; i++) {
+      const k = String(keys[i][0] || '').trim();
+      if (k) keyToRowNum[k] = i + 2;
+    }
   }
-  sheet.clearContents();
-  const allRows = [headers].concat(rows || []);
-  sheet.getRange(1, 1, allRows.length, headers.length).setValues(allRows);
-  sheet.getRange(1, 1, 1, headers.length)
-    .setFontWeight('bold')
-    .setBackground('#ecfdf5')
-    .setFontColor('#065f46');
-  sheet.setFrozenRows(1);
+
+  const toAppend = [];
+  let changed = 0;
+
+  for (let i = 0; i < incomingRows.length; i++) {
+    const row = incomingRows[i];
+    const key = String(row[0] || '').trim();
+    if (!key) continue;
+
+    // Normalize row width to header count and escape formula-injection characters
+    const normalized = new Array(headers.length);
+    for (let c = 0; c < headers.length; c++) {
+      normalized[c] = c < row.length ? safeCell(row[c]) : '';
+    }
+
+    if (keyToRowNum[key]) {
+      const rowNum = keyToRowNum[key];
+      sheet.getRange(rowNum, 1, 1, headers.length).setValues([normalized]);
+    } else {
+      toAppend.push(normalized);
+      keyToRowNum[key] = lastRow + toAppend.length;
+    }
+    changed++;
+  }
+
+  if (toAppend.length > 0) {
+    const startRow = sheet.getLastRow() + 1;
+    sheet.getRange(startRow, 1, toAppend.length, headers.length).setValues(toAppend);
+  }
+  return changed;
+}
+
+function markExpensesDeleted(expenseIds) {
+  if (!expenseIds || expenseIds.length === 0) return;
+  const sheet = ensureSheet('Field_Expenses');
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return;
+  const idCol = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+  const statusColIndex = TAB_HEADERS.Field_Expenses.indexOf('Status') + 1;
+  if (statusColIndex < 1) return;
+
+  const delSet = {};
+  for (let i = 0; i < expenseIds.length; i++) {
+    delSet[String(expenseIds[i]).trim()] = true;
+  }
+  for (let r = 0; r < idCol.length; r++) {
+    const rowId = String(idCol[r][0] || '').trim();
+    if (rowId && delSet[rowId]) {
+      sheet.getRange(r + 2, statusColIndex).setValue('Deleted');
+    }
+  }
 }
 
 function doPost(e) {
+  let lock = null;
   try {
-    ensureAllTabsAndHeaders();
-    const payload = JSON.parse(e.postData.contents);
+    if (!e || !e.postData || !e.postData.contents) {
+      return jsonResponse({ ok: false, error: 'Empty request body.' });
+    }
 
-    // Read-only Users lookup fallback via POST if requested
+    const expectedSecret = PropertiesService.getScriptProperties().getProperty('SHEET_SYNC_SECRET');
+    if (!expectedSecret) {
+      return jsonResponse({ ok: false, error: 'SHEET_SYNC_SECRET is not set in Apps Script Properties.' });
+    }
+
+    const payload = JSON.parse(e.postData.contents);
+    if (!secretsMatch(payload.secret, expectedSecret)) {
+      return jsonResponse({ ok: false, error: 'Unauthorized request.' });
+    }
+
+    lock = LockService.getScriptLock();
+    lock.waitLock(20000);
+
     if (payload.action === 'getUsers') {
       const users = readUsersFromSheet();
-      return ContentService.createTextOutput(JSON.stringify({ ok: true, users: users, fetchedAt: new Date().toISOString() }))
-        .setMimeType(ContentService.MimeType.JSON);
+      return jsonResponse({ ok: true, users: users });
     }
 
-    const ws = payload.workspace;
-    if (!ws) {
-      return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'Missing workspace' }))
-        .setMimeType(ContentService.MimeType.JSON);
+    if (payload.action !== 'syncRecords') {
+      return jsonResponse({ ok: false, error: 'Unknown action.' });
     }
 
-    const officerName = (ws.profile && ws.profile.name) || 'Field Executive';
+    const rec = payload.records;
+    if (!rec || typeof rec !== 'object') {
+      return jsonResponse({ ok: false, error: 'Missing records payload.' });
+    }
 
-    // NOTE: The "Users" tab is maintained directly in Google Sheets and is NOT overwritten here.
+    const shifts = Array.isArray(rec.shifts) ? rec.shifts : [];
+    const farmers = Array.isArray(rec.farmers) ? rec.farmers : [];
+    const visits = Array.isArray(rec.visits) ? rec.visits : [];
+    const expenses = Array.isArray(rec.expenses) ? rec.expenses : [];
+    const routePoints = Array.isArray(rec.routePoints) ? rec.routePoints : [];
+    const deletedExpenseIds = Array.isArray(rec.deletedExpenseIds) ? rec.deletedExpenseIds : [];
+
+    // Empty request must change nothing
+    if (
+      shifts.length === 0 &&
+      farmers.length === 0 &&
+      visits.length === 0 &&
+      expenses.length === 0 &&
+      routePoints.length === 0 &&
+      deletedExpenseIds.length === 0
+    ) {
+      return jsonResponse({ ok: true, changed: 0, photoLinks: {} });
+    }
+
+    ensureAllTabsAndHeaders();
+    const photoLinks = {};
 
     // 1. Shifts_Odometer
-    const shiftRows = (ws.shifts || []).map(function(s) {
-      const startPhotoLink = s.startPhotoDataUrl
-        ? saveDataUrlToDrive(s.startPhotoDataUrl, 'StartKM_' + s.id)
-        : '';
-      const endPhotoLink = s.endPhotoDataUrl
-        ? saveDataUrlToDrive(s.endPhotoDataUrl, 'EndKM_' + s.id)
-        : '';
+    const shiftRows = shifts.map(function(s) {
+      const startLink = savePrivatePhotoToDriveOnce(
+        s.startPhotoDataUrl,
+        s.startPhotoDriveLink,
+        'StartKM_' + s.id,
+        photoLinks,
+        'shift_start:' + s.id
+      );
+      const endLink = savePrivatePhotoToDriveOnce(
+        s.endPhotoDataUrl,
+        s.endPhotoDriveLink,
+        'EndKM_' + s.id,
+        photoLinks,
+        'shift_end:' + s.id
+      );
       return [
         s.id,
-        s.officerName || officerName,
-        s.date,
-        s.startTime,
+        s.officerName || '',
+        s.date || '',
+        s.startTime || '',
         s.endTime || '',
-        s.startKm,
-        s.endKm !== null && s.endKm !== undefined ? s.endKm : '',
-        s.distanceKm !== null && s.distanceKm !== undefined ? s.distanceKm : '',
-        startPhotoLink,
-        endPhotoLink,
-        s.status
+        s.startKm !== undefined && s.startKm !== null ? s.startKm : '',
+        s.endKm !== undefined && s.endKm !== null ? s.endKm : '',
+        s.distanceKm !== undefined && s.distanceKm !== null ? s.distanceKm : '',
+        startLink,
+        endLink,
+        s.status || '',
+        s.needsReadingCheck ? 'Check reading' : ''
       ];
     });
-    writeTableRows('Shifts_Odometer', shiftRows);
+    upsertRowsByKey('Shifts_Odometer', shiftRows);
 
-    // 2. Farmers_Plots
-    const farmerPlotRows = [];
-    (ws.farmers || []).forEach(function(f) {
+    // 2. Farmers_Plots (keyed by Farmer ID + Plot ID)
+    const farmerRows = [];
+    farmers.forEach(function(f) {
+      const lat = f.gpsLocation && f.gpsLocation.lat !== undefined ? f.gpsLocation.lat : '';
+      const lng = f.gpsLocation && f.gpsLocation.lng !== undefined ? f.gpsLocation.lng : '';
       (f.plots || []).forEach(function(p) {
-        farmerPlotRows.push([
+        const key = String(f.id) + '__' + String(p.id);
+        farmerRows.push([
+          key,
           f.id,
-          f.farmerName,
-          f.mobile,
-          f.village,
-          f.taluka,
-          f.district,
-          f.soilType,
-          p.plotCode,
-          p.plotName,
-          p.varietyName,
-          p.acreage,
+          p.id,
+          f.farmerName || '',
+          f.mobile || '',
+          f.village || '',
+          f.taluka || '',
+          f.district || '',
+          f.soilType || '',
+          p.plotCode || '',
+          p.plotName || '',
+          p.varietyName || '',
+          p.acreage || '',
           p.numberOfPlants || 0,
-          p.plantationAgeYears,
-          p.dateOfPruning,
+          p.plantationAgeYears || '',
+          p.dateOfPruning || '',
           p.maturityDays || '',
-          p.dateOfHarvest,
+          p.dateOfHarvest || '',
           p.stage || '',
-          p.expectedYieldPerAcreMt && p.expectedYieldPerAcreMt > 0
-            ? p.expectedYieldPerAcreMt
-            : p.acreage > 0 && p.expectedYieldMt > 0
-              ? Number((p.expectedYieldMt / p.acreage).toFixed(1))
-              : '',
+          p.expectedYieldPerAcreMt || '',
           p.procuredQtyKg || 0,
           p.brixLevel > 0 ? p.brixLevel : '',
-          p.exportGrade,
-          f.gpsLocation ? f.gpsLocation.lat : '',
-          f.gpsLocation ? f.gpsLocation.lng : ''
+          p.exportGrade || '',
+          lat,
+          lng
         ]);
       });
     });
-    writeTableRows('Farmers_Plots', farmerPlotRows);
+    upsertRowsByKey('Farmers_Plots', farmerRows);
 
-    // 3. Plot_Visits
+    // 3. Plot_Visits (keyed by Visit ID + Plot ID)
     const visitRows = [];
-    (ws.visits || []).forEach(function(v) {
-      const visitPhotoLink = v.photoDataUrl
-        ? saveDataUrlToDrive(v.photoDataUrl, 'Visit_' + v.id)
-        : '';
+    visits.forEach(function(v) {
+      const visitLink = savePrivatePhotoToDriveOnce(
+        v.photoDataUrl,
+        v.photoDriveLink,
+        'Visit_' + v.id,
+        photoLinks,
+        'visit:' + v.id
+      );
+      const lat = v.gpsLocation && v.gpsLocation.lat !== undefined ? v.gpsLocation.lat : '';
+      const lng = v.gpsLocation && v.gpsLocation.lng !== undefined ? v.gpsLocation.lng : '';
       (v.plotsInspected || []).forEach(function(p) {
+        const key = String(v.id) + '__' + String(p.plotId);
         visitRows.push([
+          key,
           v.id,
-          v.officerName || officerName,
-          v.checkInTime,
+          p.plotId,
+          v.officerName || '',
+          v.checkInTime || '',
           v.checkOutTime || '',
           v.status || (v.checkOutTime ? 'Completed' : 'In Progress'),
-          v.farmerName,
-          v.farmerMobile,
-          v.village,
-          v.visitType,
-          p.plotCode,
-          p.plotName,
-          p.varietyName,
-          p.dateOfPruning,
+          v.farmerName || '',
+          v.farmerMobile || '',
+          v.village || '',
+          v.visitType || '',
+          p.plotCode || '',
+          p.plotName || '',
+          p.varietyName || '',
+          p.dateOfPruning || '',
           p.maturityDays || '',
-          p.dateOfHarvest,
+          p.dateOfHarvest || '',
           p.stage || '',
           p.expectedHarvestYieldMt > 0 ? p.expectedHarvestYieldMt : '',
           p.brixLevel > 0 ? p.brixLevel : '',
-          p.exportGrade,
-          v.gpsLocation ? v.gpsLocation.lat : '',
-          v.gpsLocation ? v.gpsLocation.lng : '',
+          p.exportGrade || '',
+          lat,
+          lng,
           v.notes || '',
-          visitPhotoLink
+          visitLink
         ]);
       });
     });
-    writeTableRows('Plot_Visits', visitRows);
+    upsertRowsByKey('Plot_Visits', visitRows);
 
     // 4. Field_Expenses
-    const expenseRows = (ws.expenses || []).map(function(exp) {
-      const billLink = exp.billPhotoDataUrl
-        ? saveDataUrlToDrive(exp.billPhotoDataUrl, 'Bill_' + exp.id)
-        : '';
+    const expenseRows = expenses.map(function(exp) {
+      const billLink = savePrivatePhotoToDriveOnce(
+        exp.billPhotoDataUrl,
+        exp.billDriveLink,
+        'Bill_' + exp.id,
+        photoLinks,
+        'expense:' + exp.id
+      );
       return [
         exp.id,
-        exp.officerName || officerName,
-        exp.date,
-        exp.category,
-        exp.amountInr,
+        exp.officerName || '',
+        exp.date || '',
+        exp.category || '',
+        exp.amountInr !== undefined ? exp.amountInr : '',
         exp.distanceKm !== undefined ? exp.distanceKm : '',
         exp.ratePerKm !== undefined ? exp.ratePerKm : '',
         billLink,
         exp.notes || '',
-        exp.status
+        exp.status || 'Submitted',
+        exp.decisionReason || '',
+        exp.decidedByName || '',
+        exp.decidedAt || ''
       ];
     });
-    writeTableRows('Field_Expenses', expenseRows);
+    upsertRowsByKey('Field_Expenses', expenseRows);
 
-    // 5. GPS_Route_Log
-    const routeRows = ((ws.profile && ws.profile.routeTrail) || []).map(function(pt) {
-      return [
-        pt.timestamp,
-        officerName,
-        pt.label || 'Checkpoint',
-        pt.lat,
-        pt.lng
-      ];
-    });
-    writeTableRows('GPS_Route_Log', routeRows);
+    // Mark deleted expenses as "Deleted" instead of wiping the sheet
+    markExpensesDeleted(deletedExpenseIds);
 
-    return ContentService.createTextOutput(JSON.stringify({ ok: true, syncedAt: new Date().toISOString() }))
-      .setMimeType(ContentService.MimeType.JSON);
+    // 5. GPS_Route_Log (records officer name and skips empty coordinates)
+    const routeRows = routePoints
+      .filter(function(pt) {
+        return typeof pt.lat === 'number' && typeof pt.lng === 'number' && (pt.lat !== 0 || pt.lng !== 0);
+      })
+      .map(function(pt) {
+        return [
+          pt.id || (pt.timestamp + '_' + pt.lat + '_' + pt.lng),
+          pt.timestamp || '',
+          pt.officerName || '',
+          pt.label || 'Checkpoint',
+          pt.lat,
+          pt.lng
+        ];
+      });
+    upsertRowsByKey('GPS_Route_Log', routeRows);
+
+    return jsonResponse({ ok: true, photoLinks: photoLinks });
   } catch (err) {
-    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: String(err) }))
-      .setMimeType(ContentService.MimeType.JSON);
+    return jsonResponse({ ok: false, error: String(err) });
+  } finally {
+    if (lock) {
+      try { lock.releaseLock(); } catch (ignore) {}
+    }
   }
 }
 
@@ -438,7 +590,7 @@ function openMonitoringMap() {
 function getMonitoringMapData() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   function readObjects(tabName) {
-    const s = ss.getSheetByName(tabName);
+    const s = findSheetCaseInsensitive(ss, tabName);
     if (!s || s.getLastRow() < 2) return [];
     const values = s.getDataRange().getValues();
     const headers = values[0];
@@ -460,7 +612,7 @@ export const GOOGLE_SHEET_MAP_DIALOG_HTML = `<!DOCTYPE html>
 <html>
   <head>
     <meta charset="utf-8" />
-    <title>VitiForce Live Route & Vineyard Plot Map</title>
+    <title>VitiForce Live Route &amp; Vineyard Plot Map</title>
     <link
       rel="stylesheet"
       href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
@@ -471,6 +623,7 @@ export const GOOGLE_SHEET_MAP_DIALOG_HTML = `<!DOCTYPE html>
       .topbar { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; background: #ffffff; border-bottom: 1px solid #e2e8f0; font-size: 13px; }
       .legend { display: flex; gap: 16px; align-items: center; }
       .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; }
+      #empty-msg { display: none; padding: 28px; text-align: center; font-size: 13px; color: #475569; }
       #map { width: 100%; height: 620px; }
     </style>
   </head>
@@ -482,9 +635,30 @@ export const GOOGLE_SHEET_MAP_DIALOG_HTML = `<!DOCTYPE html>
         <span><i class="dot" style="background:#2563eb"></i>Route Checkpoint</span>
       </div>
     </div>
+    <div id="empty-msg">No GPS locations have been captured yet. Records saved without GPS are skipped on the map.</div>
     <div id="map"></div>
     <script>
-      const map = L.map('map').setView([20.145, 73.98], 11);
+      function esc(val) {
+        return String(val === null || val === undefined ? '' : val)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      function validCoord(latRaw, lngRaw) {
+        if (latRaw === '' || latRaw === null || latRaw === undefined) return null;
+        if (lngRaw === '' || lngRaw === null || lngRaw === undefined) return null;
+        const lat = Number(latRaw);
+        const lng = Number(lngRaw);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+        if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+        if (lat === 0 && lng === 0) return null;
+        return [lat, lng];
+      }
+
+      const map = L.map('map').setView([20.5937, 78.9629], 5);
       L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
         maxZoom: 18,
         attribution: '&copy; OpenStreetMap'
@@ -493,55 +667,60 @@ export const GOOGLE_SHEET_MAP_DIALOG_HTML = `<!DOCTYPE html>
       google.script.run.withSuccessHandler(function(data) {
         const bounds = [];
 
-        // Plot markers
+        // Vineyard plot markers (skip rows with empty/missing GPS)
         (data.plots || []).forEach(function(p) {
-          const lat = Number(p['GPS Lat']);
-          const lng = Number(p['GPS Lng']);
-          if (!lat || !lng) return;
-          bounds.push([lat, lng]);
-          L.circleMarker([lat, lng], {
+          const coord = validCoord(p['GPS Lat'], p['GPS Lng']);
+          if (!coord) return;
+          bounds.push(coord);
+          L.circleMarker(coord, {
             radius: 8,
             fillColor: '#059669',
             color: '#ffffff',
             weight: 2,
             fillOpacity: 0.9
           }).addTo(map).bindPopup(
-            '<b>' + p['Plot Code'] + ' · ' + p['Plot Name'] + '</b><br/>' +
-            'Farmer: ' + p['Farmer Name'] + ' (' + p['Village'] + ')<br/>' +
-            'Variety: ' + p['Grape Variety'] + ' · Plants: ' + (p['Number of Plants'] || '—') + ' · Age: ' + p['Plantation Age (Yrs)'] + ' yrs<br/>' +
-            'Soil: ' + p['Soil Type'] + '<br/>' +
-            'Pruning: ' + p['Date of Pruning'] + ' · Maturity: ' + (p['Maturity Days'] ? p['Maturity Days'] + 'd' : '—') + ' · Harvest: ' + p['Date of Harvest'] + '<br/>' +
-            'Exp. Yield / Acre: ' + (p['Exp. Yield / Acre (MT)'] ? p['Exp. Yield / Acre (MT)'] + ' MT' : '—') + ' · Brix: ' + (p['Brix Level'] ? p['Brix Level'] + '°' : '—')
+            '<b>' + esc(p['Plot Code']) + ' · ' + esc(p['Plot Name']) + '</b><br/>' +
+            'Farmer: ' + esc(p['Farmer Name']) + ' (' + esc(p['Village']) + ')<br/>' +
+            'Variety: ' + esc(p['Grape Variety']) + ' · Plants: ' + esc(p['Number of Plants'] || '—') + '<br/>' +
+            'Soil: ' + esc(p['Soil Type']) + '<br/>' +
+            'Pruning: ' + esc(p['Date of Pruning']) + ' · Maturity: ' + (p['Maturity Days'] ? esc(p['Maturity Days']) + 'd' : '—') + ' · Harvest: ' + esc(p['Date of Harvest']) + '<br/>' +
+            'Exp. Yield / Acre: ' + (p['Exp. Yield / Acre (MT)'] ? esc(p['Exp. Yield / Acre (MT)']) + ' MT' : '—')
           );
         });
 
-        // Route polyline & checkpoints
-        const routeLatLngs = [];
-        (data.routes || []).forEach(function(r, idx) {
-          const lat = Number(r['Latitude']);
-          const lng = Number(r['Longitude']);
-          if (!lat || !lng) return;
-          routeLatLngs.push([lat, lng]);
-          bounds.push([lat, lng]);
-          L.circleMarker([lat, lng], {
+        // Route checkpoints grouped by officer (skip rows with empty/missing GPS)
+        const byOfficer = {};
+        (data.routes || []).forEach(function(r) {
+          const coord = validCoord(r['Latitude'], r['Longitude']);
+          if (!coord) return;
+          const officer = String(r['Officer Name'] || 'Officer');
+          if (!byOfficer[officer]) byOfficer[officer] = [];
+          byOfficer[officer].push({ coord: coord, row: r });
+          bounds.push(coord);
+          L.circleMarker(coord, {
             radius: 6,
             fillColor: '#2563eb',
             color: '#ffffff',
             weight: 2,
             fillOpacity: 0.95
           }).addTo(map).bindPopup(
-            '<b>#' + (idx + 1) + ' ' + r['Checkpoint Label'] + '</b><br/>' +
-            'Officer: ' + r['Officer Name'] + '<br/>' +
-            'Time: ' + r['Timestamp']
+            '<b>' + esc(r['Checkpoint Label']) + '</b><br/>' +
+            'Officer: ' + esc(officer) + '<br/>' +
+            'Time: ' + esc(r['Timestamp'])
           );
         });
 
-        if (routeLatLngs.length > 1) {
-          L.polyline(routeLatLngs, { color: '#2563eb', weight: 3, dashArray: '6, 6' }).addTo(map);
-        }
+        Object.keys(byOfficer).forEach(function(officer) {
+          const pts = byOfficer[officer].map(function(item) { return item.coord; });
+          if (pts.length > 1) {
+            L.polyline(pts, { color: '#2563eb', weight: 3, dashArray: '6, 6' }).addTo(map);
+          }
+        });
 
         if (bounds.length > 0) {
-          map.fitBounds(bounds, { padding: [30, 30] });
+          map.fitBounds(bounds, { padding: [30, 30], maxZoom: 15 });
+        } else {
+          document.getElementById('empty-msg').style.display = 'block';
         }
       }).getMonitoringMapData();
     </script>

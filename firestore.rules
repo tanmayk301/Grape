@@ -1,0 +1,11 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Only the VitiForce Express server may read or write Firestore.
+    // All direct access from browsers and client SDKs is denied.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -3,9 +3,10 @@
   "appName": "VitiForce",
   "webDir": "dist",
   "server": {
-    "url": "https://ais-pre-bwm36oppn3337je5arbyqa-946307422944.asia-southeast1.run.app",
+    "url": "https://REPLACE_WITH_PUBLISHED_URL",
     "androidScheme": "https",
-    "cleartext": false
+    "cleartext": false,
+    "errorPath": "offline.html"
   },
   "android": {
     "allowMixedContent": false,

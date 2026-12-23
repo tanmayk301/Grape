@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import type { SheetWebhookConfig } from '../types/fieldForce';
+import { formatIstTime } from '../utils/formatters';
 import {
   GOOGLE_APPS_SCRIPT_CODE_GS,
   GOOGLE_SHEET_MAP_DIALOG_HTML,
@@ -154,16 +155,12 @@ export const SheetSetupModal: React.FC<SheetSetupModalProps> = ({
                   Google Apps Script Web App URL (Auto-Sync Endpoint)
                 </label>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Every Start/End Day, Farmer Plot update, Visit, and Expense automatically syncs to this URL in the background.
+                  Uses POST with <span className="font-mono">SHEET_SYNC_SECRET</span> in the JSON body (never in the URL). Updates rows by record ID without clearing tabs.
                 </p>
               </div>
               {config?.lastAutoSyncAt && (
                 <span className="text-[11px] font-mono text-emerald-700 whitespace-nowrap shrink-0">
-                  Last sync:{' '}
-                  {new Date(config.lastAutoSyncAt).toLocaleTimeString([], {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  })}
+                  Last sync: {formatIstTime(config.lastAutoSyncAt)} IST
                 </span>
               )}
             </div>
@@ -233,15 +230,13 @@ export const SheetSetupModal: React.FC<SheetSetupModalProps> = ({
                 <span className="font-mono text-[11px] text-slate-800">MapDialog</span> and paste the HTML below.
               </li>
               <li className="p-2.5 rounded-lg bg-slate-50 border border-slate-200/80">
-                <strong className="text-slate-900">3. Deploy / Redeploy Web App:</strong> Click{' '}
-                <span className="font-mono text-[11px] text-slate-800">Deploy → New deployment → Web app</span> (or{' '}
-                <span className="font-mono text-[11px] text-slate-800">Manage deployments → Edit → New version</span> when updating an existing script). Set{' '}
-                <em>Execute as: Me</em> and <em>Who has access: Anyone</em>.
+                <strong className="text-slate-900">3. Set SHEET_SYNC_SECRET:</strong> In Apps Script, open{' '}
+                <span className="font-mono text-[11px] text-slate-800">Project Settings → Script Properties</span>, add key{' '}
+                <span className="font-mono text-[11px] text-slate-800">SHEET_SYNC_SECRET</span>, and add the exact same value in app Secrets.
               </li>
               <li className="p-2.5 rounded-lg bg-slate-50 border border-slate-200/80">
-                <strong className="text-slate-900">4. Live Users Sheet (Read-Only):</strong> Keep{' '}
-                <span className="font-mono text-[11px] text-slate-800">Name, Phone Number, Password, Role</span> in your{' '}
-                <span className="font-mono text-[11px] text-slate-800">Users</span> tab. VitiForce never overwrites it and automatically stays in sync. Restrict sheet sharing to trusted admins only.
+                <strong className="text-slate-900">4. Deploy &amp; Users Tab:</strong> Deploy as Web app (<em>Execute as: Me</em>, <em>Who has access: Anyone</em>). Keep{' '}
+                <span className="font-mono text-[11px] text-slate-800">Name, Phone Number, Password, Role</span> in <span className="font-mono text-[11px] text-slate-800">Users</span>; passwords are stored only as hashes in Firestore and Sheet rows cannot grant Admin access.
               </li>
             </ol>
           </div>

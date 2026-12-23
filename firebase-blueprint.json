@@ -1,0 +1,226 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "VitiForce staff or admin account stored server-side.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "mobile": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["Admin", "Field Executive"] },
+        "zone": { "type": "string", "maxLength": 120 },
+        "petrolRatePerKm": { "type": "number" },
+        "active": { "type": "boolean" },
+        "hasPassword": { "type": "boolean" },
+        "passwordHash": { "type": "string", "maxLength": 256 },
+        "passwordSalt": { "type": "string", "maxLength": 128 },
+        "tokenVersion": { "type": "number" },
+        "source": { "type": "string", "enum": ["local", "sheet"] },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "name", "mobile", "role", "zone", "petrolRatePerKm", "active", "createdAt"]
+    },
+    "Shift": {
+      "title": "Shift",
+      "description": "Daily field shift and odometer reading.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 80 },
+        "officerName": { "type": "string", "maxLength": 120 },
+        "date": { "type": "string", "maxLength": 20 },
+        "startTime": { "type": "string", "maxLength": 40 },
+        "endTime": { "type": "string", "maxLength": 40 },
+        "syncedAt": { "type": "string", "maxLength": 40 },
+        "startKm": { "type": "number" },
+        "endKm": { "type": "number" },
+        "distanceKm": { "type": "number" },
+        "startPhotoId": { "type": "string", "maxLength": 100 },
+        "endPhotoId": { "type": "string", "maxLength": 100 },
+        "status": { "type": "string", "enum": ["Active", "Completed"] },
+        "needsReadingCheck": { "type": "boolean" }
+      },
+      "required": ["id", "userId", "date", "startTime", "startKm", "status"]
+    },
+    "Farmer": {
+      "title": "Farmer",
+      "description": "Registered grape farmer profile and vineyard plots.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "farmerName": { "type": "string", "maxLength": 140 },
+        "mobile": { "type": "string", "maxLength": 32 },
+        "village": { "type": "string", "maxLength": 120 },
+        "taluka": { "type": "string", "maxLength": 120 },
+        "district": { "type": "string", "maxLength": 120 },
+        "soilType": { "type": "string", "maxLength": 80 },
+        "createdByUserId": { "type": "string", "maxLength": 80 },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "syncedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "farmerName", "mobile", "createdByUserId", "createdAt"]
+    },
+    "Visit": {
+      "title": "Visit",
+      "description": "Farmer plot inspection visit record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 80 },
+        "officerName": { "type": "string", "maxLength": 120 },
+        "farmerId": { "type": "string", "maxLength": 80 },
+        "farmerName": { "type": "string", "maxLength": 140 },
+        "farmerMobile": { "type": "string", "maxLength": 32 },
+        "village": { "type": "string", "maxLength": 120 },
+        "visitType": { "type": "string", "maxLength": 80 },
+        "checkInTime": { "type": "string", "maxLength": 40 },
+        "checkOutTime": { "type": "string", "maxLength": 40 },
+        "syncedAt": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["In Progress", "Completed"] },
+        "notes": { "type": "string", "maxLength": 4000 },
+        "photoId": { "type": "string", "maxLength": 100 },
+        "photoFileName": { "type": "string", "maxLength": 200 },
+        "photoDriveLink": { "type": "string", "maxLength": 500 }
+      },
+      "required": ["id", "userId", "farmerId", "checkInTime", "status"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Field expense claim with approval workflow.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 80 },
+        "officerName": { "type": "string", "maxLength": 120 },
+        "date": { "type": "string", "maxLength": 20 },
+        "category": { "type": "string", "enum": ["Food Allowance", "Petrol Allowance", "Other"] },
+        "amountInr": { "type": "number" },
+        "distanceKm": { "type": "number" },
+        "ratePerKm": { "type": "number" },
+        "billPhotoId": { "type": "string", "maxLength": 100 },
+        "billFileName": { "type": "string", "maxLength": 200 },
+        "billDriveLink": { "type": "string", "maxLength": 500 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["Submitted", "Approved", "Rejected"] },
+        "decisionReason": { "type": "string", "maxLength": 1000 },
+        "decidedByUserId": { "type": "string", "maxLength": 80 },
+        "decidedByName": { "type": "string", "maxLength": 120 },
+        "decidedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "syncedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "userId", "date", "category", "amountInr", "status", "createdAt"]
+    },
+    "RoutePoint": {
+      "title": "RoutePoint",
+      "description": "Individual GPS route breadcrumb.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 100, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 80 },
+        "officerName": { "type": "string", "maxLength": 120 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "accuracy": { "type": "number" },
+        "timestamp": { "type": "string", "maxLength": 40 },
+        "label": { "type": "string", "maxLength": 300 }
+      },
+      "required": ["id", "userId", "lat", "lng", "timestamp"]
+    },
+    "Photo": {
+      "title": "Photo",
+      "description": "Separate photo document loaded on demand.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 100, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUserId": { "type": "string", "maxLength": 80 },
+        "recordType": { "type": "string", "enum": ["shift_start", "shift_end", "visit", "expense"] },
+        "recordId": { "type": "string", "maxLength": 80 },
+        "fileName": { "type": "string", "maxLength": 200 },
+        "dataUrl": { "type": "string", "maxLength": 850000 },
+        "driveLink": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "ownerUserId", "recordType", "recordId", "dataUrl", "createdAt"]
+    },
+    "Setting": {
+      "title": "Setting",
+      "description": "Server-side application settings such as sheet webhook config and migration markers.",
+      "type": "object",
+      "properties": {
+        "key": { "type": "string", "maxLength": 80 }
+      },
+      "required": ["key"]
+    },
+    "Session": {
+      "title": "Session",
+      "description": "Active server-verified login sessions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 120 },
+        "userId": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "expiresAt": { "type": "string", "maxLength": 40 },
+        "revoked": { "type": "boolean" }
+      },
+      "required": ["id", "userId", "createdAt", "expiresAt", "revoked"]
+    },
+    "LoginLockout": {
+      "title": "LoginLockout",
+      "description": "Per-account failed login counter and lockout window.",
+      "type": "object",
+      "properties": {
+        "key": { "type": "string", "maxLength": 128 },
+        "failedAttempts": { "type": "number" },
+        "lockedUntilMs": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["key", "failedAttempts", "lockedUntilMs", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Server-only staff and admin accounts."
+    },
+    "/shifts/{shiftId}": {
+      "schema": { "$ref": "#/entities/Shift" },
+      "description": "Server-only daily shifts."
+    },
+    "/farmers/{farmerId}": {
+      "schema": { "$ref": "#/entities/Farmer" },
+      "description": "Server-only farmer registry."
+    },
+    "/visits/{visitId}": {
+      "schema": { "$ref": "#/entities/Visit" },
+      "description": "Server-only farmer visit records."
+    },
+    "/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/Expense" },
+      "description": "Server-only expense claims."
+    },
+    "/routePoints/{pointId}": {
+      "schema": { "$ref": "#/entities/RoutePoint" },
+      "description": "Server-only GPS route points."
+    },
+    "/photos/{photoId}": {
+      "schema": { "$ref": "#/entities/Photo" },
+      "description": "Server-only compressed photo documents loaded on demand."
+    },
+    "/settings/{settingKey}": {
+      "schema": { "$ref": "#/entities/Setting" },
+      "description": "Server-only configuration and migration metadata."
+    },
+    "/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/Session" },
+      "description": "Server-only login session records."
+    },
+    "/loginLockouts/{lockoutKey}": {
+      "schema": { "$ref": "#/entities/LoginLockout" },
+      "description": "Server-only failed password attempt counters."
+    }
+  }
+}

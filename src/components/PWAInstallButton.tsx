@@ -3,8 +3,12 @@ import {createPortal} from 'react-dom';
 import {Check, Copy, Download, Share2, Smartphone, X} from 'lucide-react';
 import {usePWAInstall} from '../utils/usePWAInstall';
 
-const SHARED_APP_URL =
-  'https://ais-pre-bwm36oppn3337je5arbyqa-946307422944.asia-southeast1.run.app';
+function getShareAppUrl(): string {
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin;
+  }
+  return '';
+}
 
 function copyTextFallback(text: string): boolean {
   try {
@@ -33,7 +37,7 @@ export function PWAInstallButton() {
   const [copied, setCopied] = useState(false);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
 
-  const shareUrl = SHARED_APP_URL;
+  const shareUrl = getShareAppUrl();
 
   const handleCopyLink = async () => {
     let success = false;

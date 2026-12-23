@@ -2,9 +2,11 @@ import {useEffect, useMemo, useState, type FormEvent} from 'react';
 import {Gauge, LogIn, Navigation, Play, UserPlus} from 'lucide-react';
 import {
   type Farmer,
+  type LatLng,
   type PlotVisitSnapshot,
   type VisitType,
 } from '../types/fieldForce';
+import {captureDeviceGps, formatGpsText} from '../utils/formatters';
 
 interface LogVisitModalProps {
   open: boolean;
@@ -18,7 +20,7 @@ interface LogVisitModalProps {
     farmerId: string;
     visitType: VisitType;
     checkInTime: string;
-    gpsLocation: {lat: number; lng: number};
+    gpsLocation: LatLng | null;
     plotsInspected: PlotVisitSnapshot[];
     notes: string;
   }) => Promise<void>;
@@ -46,11 +48,9 @@ export function LogVisitModal({
   const [visitType, setVisitType] = useState<VisitType>(
     'Deal Finalization / Negotiation'
   );
-  const [gpsLocation, setGpsLocation] = useState<{lat: number; lng: number}>({
-    lat: 20.1654,
-    lng: 74.0012,
-  });
+  const [gpsLocation, setGpsLocation] = useState<LatLng | null>(null);
   const [gpsNotice, setGpsNotice] = useState<string | null>(null);
+  const [capturingGps, setCapturingGps] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -58,6 +58,19 @@ export function LogVisitModal({
     () => farmers.find((f) => f.id === farmerId) || farmers[0],
     [farmers, farmerId]
   );
+
+  const handleCaptureBrowserGps = async () => {
+    setCapturingGps(true);
+    setGpsNotice('Acquiring live phone GPS...');
+    const res = await captureDeviceGps(10000);
+    setGpsLocation(res.location);
+    setGpsNotice(
+      res.location
+        ? `Live GPS captured (${formatGpsText(res.location)})`
+        : res.error || 'GPS not captured'
+    );
+    setCapturingGps(false);
+  };
 
   useEffect(() => {
     if (initialFarmerId) {
@@ -68,42 +81,16 @@ export function LogVisitModal({
   }, [initialFarmerId, farmers, farmerId]);
 
   useEffect(() => {
-    if (!selectedFarmer) return;
-    setGpsLocation(selectedFarmer.gpsLocation);
-    setGpsNotice(null);
-  }, [selectedFarmer]);
-
-  useEffect(() => {
-    if (!open) {
+    if (open) {
+      void handleCaptureBrowserGps();
+    } else {
       setSubmitError(null);
       setGpsNotice(null);
+      setGpsLocation(null);
     }
   }, [open]);
 
   if (!open) return null;
-
-  const handleCaptureBrowserGps = () => {
-    if (!navigator.geolocation) {
-      setGpsNotice('Browser GPS unavailable; using vineyard coordinates.');
-      return;
-    }
-    setGpsNotice('Acquiring GPS fix...');
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setGpsLocation({
-          lat: Number(pos.coords.latitude.toFixed(5)),
-          lng: Number(pos.coords.longitude.toFixed(5)),
-        });
-        setGpsNotice(
-          `Captured live GPS (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)})`
-        );
-      },
-      () => {
-        setGpsNotice('GPS access declined; retaining vineyard coordinates.');
-      },
-      {enableHighAccuracy: true, timeout: 6000}
-    );
-  };
 
   const handlePunchIn = async (e: FormEvent) => {
     e.preventDefault();
@@ -306,16 +293,17 @@ export function LogVisitModal({
                 ))}
               </div>
               <div className="pt-2 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2">
-                <span className="font-mono tabular-nums text-slate-500">
-                  GPS: {gpsLocation.lat.toFixed(4)}, {gpsLocation.lng.toFixed(4)}
+                <span className="font-mono tabular-nums text-slate-600">
+                  GPS: {formatGpsText(gpsLocation)}
                 </span>
                 <button
                   type="button"
-                  onClick={handleCaptureBrowserGps}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  disabled={capturingGps}
+                  onClick={() => void handleCaptureBrowserGps()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 cursor-pointer disabled:opacity-50"
                 >
                   <Navigation className="w-3 h-3" />
-                  <span>Use My GPS</span>
+                  <span>{capturingGps ? 'Capturing...' : 'Use My GPS'}</span>
                 </button>
               </div>
               {gpsNotice && <p className="text-[11px] text-slate-500">{gpsNotice}</p>}

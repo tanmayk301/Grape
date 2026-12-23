@@ -8,10 +8,12 @@ import {
   type SoilType,
   type VineyardPlot,
 } from '../types/fieldForce';
-import {addDaysToIsoDate, daysBetween, formatKg} from '../utils/formatters';
+import {addDaysToIsoDate, daysBetween, formatGpsText, formatKg} from '../utils/formatters';
 
 interface FarmerRegistryViewProps {
   farmers: Farmer[];
+  currentUserId: string;
+  isAdmin: boolean;
   hasActiveShift: boolean;
   onOpenRegisterFarmer: () => void;
   onUpdateFarmer: (
@@ -81,6 +83,8 @@ function getPerAcreYield(plot: {
 
 export function FarmerRegistryView({
   farmers,
+  currentUserId,
+  isAdmin,
   hasActiveShift,
   onOpenRegisterFarmer,
   onUpdateFarmer,
@@ -101,13 +105,13 @@ export function FarmerRegistryView({
   const [submitting, setSubmitting] = useState(false);
 
   const [singlePlot, setSinglePlot] = useState<Omit<VineyardPlot, 'id'>>({
-    plotCode: 'PLT-P4',
-    plotName: 'Plot 4 · Canal Block',
+    plotCode: 'PLT-P1',
+    plotName: '',
     varietyName: 'Thompson Seedless',
-    acreage: 2.0,
+    acreage: 0,
     numberOfPlants: 0,
-    plantationAgeYears: 4,
-    dateOfPruning: '2026-10-05',
+    plantationAgeYears: 0,
+    dateOfPruning: '',
     maturityDays: undefined,
     dateOfHarvest: '',
     stage: '',
@@ -157,12 +161,12 @@ export function FarmerRegistryView({
       farmer.village.slice(0, 3).toUpperCase().replace(/[^A-Z]/g, '') || 'PLT';
     setSinglePlot({
       plotCode: `${prefix}-P${nextNum}`,
-      plotName: `Plot ${nextNum} · Block ${nextNum}`,
+      plotName: '',
       varietyName: 'Thompson Seedless',
-      acreage: 2.0,
+      acreage: 0,
       numberOfPlants: 0,
-      plantationAgeYears: 4,
-      dateOfPruning: '2026-10-05',
+      plantationAgeYears: 0,
+      dateOfPruning: '',
       maturityDays: undefined,
       dateOfHarvest: '',
       stage: '',
@@ -341,48 +345,72 @@ export function FarmerRegistryView({
                       <span className="font-mono tabular-nums text-emerald-800 font-medium">
                         Record Procured: {formatKg(totalFarmerKg)} kg
                       </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono text-slate-500">
+                        GPS: {formatGpsText(farmer.gpsLocation, 4)}
+                      </span>
+                      {farmer.createdByName && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-slate-500">
+                            Registered by {farmer.createdByName}
+                          </span>
+                        </>
+                      )}
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
-                    <select
-                      aria-label={`Soil type for ${farmer.farmerName}`}
-                      value={farmer.soilType}
-                      onChange={(e) =>
-                        onUpdateFarmer(farmer.id, {
-                          soilType: e.target.value as SoilType,
-                        })
-                      }
-                      className="px-2.5 py-1.5 min-h-[36px] text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-700 cursor-pointer"
-                    >
-                      {SOIL_TYPE_OPTIONS.map((s) => (
-                        <option key={s} value={s}>
-                          {s}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      onClick={() => handleOpenAddPlotForFarmer(farmer)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] text-xs font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Add Plot</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onLogVisitForFarmer(farmer.id)}
-                      title={
-                        hasActiveShift
-                          ? 'Log farmer visit for this grower'
-                          : 'Start Day required before logging a visit'
-                      }
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] text-xs font-medium rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white whitespace-nowrap cursor-pointer"
-                    >
-                      <Calendar className="w-3.5 h-3.5" />
-                      <span>Log Visit</span>
-                    </button>
-                  </div>
+                  {(() => {
+                    const canEditFarmer =
+                      isAdmin ||
+                      !farmer.createdByUserId ||
+                      farmer.createdByUserId === currentUserId;
+                    return (
+                      <div className="flex items-center gap-2 shrink-0">
+                        {canEditFarmer && (
+                          <>
+                            <select
+                              aria-label={`Soil type for ${farmer.farmerName}`}
+                              value={farmer.soilType}
+                              onChange={(e) =>
+                                onUpdateFarmer(farmer.id, {
+                                  soilType: e.target.value as SoilType,
+                                })
+                              }
+                              className="px-2.5 py-1.5 min-h-[36px] text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-700 cursor-pointer"
+                            >
+                              {SOIL_TYPE_OPTIONS.map((s) => (
+                                <option key={s} value={s}>
+                                  {s}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenAddPlotForFarmer(farmer)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] text-xs font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>Add Plot</span>
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onLogVisitForFarmer(farmer.id)}
+                          title={
+                            hasActiveShift
+                              ? 'Log farmer visit for this grower'
+                              : 'Start Day required before logging a visit'
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] text-xs font-medium rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white whitespace-nowrap cursor-pointer"
+                        >
+                          <Calendar className="w-3.5 h-3.5" />
+                          <span>Log Visit</span>
+                        </button>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="overflow-x-auto">
@@ -470,22 +498,30 @@ export function FarmerRegistryView({
                               {formatKg(plot.procuredQtyKg)} kg
                             </td>
                             <td className="py-3 px-5 text-right">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setEditingPlot({
-                                    farmerId: farmer.id,
-                                    plot: {
-                                      ...plot,
-                                      expectedYieldPerAcreMt: getPerAcreYield(plot),
-                                    },
-                                  })
-                                }
-                                className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-emerald-800 cursor-pointer"
-                              >
-                                <Edit3 className="w-3.5 h-3.5" />
-                                <span>Edit Plot</span>
-                              </button>
+                              {isAdmin ||
+                              !farmer.createdByUserId ||
+                              farmer.createdByUserId === currentUserId ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setEditingPlot({
+                                      farmerId: farmer.id,
+                                      plot: {
+                                        ...plot,
+                                        expectedYieldPerAcreMt: getPerAcreYield(plot),
+                                      },
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-emerald-800 cursor-pointer"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                  <span>Edit Plot</span>
+                                </button>
+                              ) : (
+                                <span className="text-[11px] text-slate-400">
+                                  View only
+                                </span>
+                              )}
                             </td>
                           </tr>
                         );
@@ -647,12 +683,18 @@ export function FarmerRegistryView({
                   <input
                     type="number"
                     step="0.5"
-                    min="0.5"
-                    value={singlePlot.plantationAgeYears}
+                    min="0"
+                    value={
+                      singlePlot.plantationAgeYears === 0
+                        ? ''
+                        : singlePlot.plantationAgeYears
+                    }
+                    placeholder="0"
                     onChange={(e) =>
                       setSinglePlot({
                         ...singlePlot,
-                        plantationAgeYears: Number(e.target.value),
+                        plantationAgeYears:
+                          e.target.value === '' ? 0 : Number(e.target.value),
                       })
                     }
                     className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg font-mono"

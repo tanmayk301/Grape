@@ -42,11 +42,16 @@ export type ExpenseCategory =
 export interface LatLng {
   lat: number;
   lng: number;
+  accuracy?: number;
 }
 
 export interface RouteBreadcrumb {
+  id: string;
+  userId?: string;
+  officerName?: string;
   lat: number;
   lng: number;
+  accuracy?: number;
   timestamp: string;
   label?: string;
 }
@@ -75,6 +80,17 @@ export interface GeneratedCredential {
   temporaryPassword: string;
 }
 
+export interface OdometerAdjustment {
+  oldStartKm?: number | null;
+  oldEndKm?: number | null;
+  newStartKm?: number | null;
+  newEndKm?: number | null;
+  reason: string;
+  editedByUserId: string;
+  editedByName: string;
+  editedAt: string;
+}
+
 export interface DayShiftRecord {
   id: string;
   userId?: string;
@@ -82,12 +98,30 @@ export interface DayShiftRecord {
   date: string;
   startTime: string;
   endTime: string | null;
+  syncedAt?: string;
   startKm: number;
   endKm: number | null;
   distanceKm: number | null;
+  startGps?: LatLng | null;
+  endGps?: LatLng | null;
+  startPhotoId?: string;
+  endPhotoId?: string;
   startPhotoDataUrl?: string;
   endPhotoDataUrl?: string;
+  startPhotoDriveLink?: string;
+  endPhotoDriveLink?: string;
+  needsReadingCheck?: boolean;
+  adjustments?: OdometerAdjustment[];
   status: 'Active' | 'Completed';
+}
+
+export interface ActiveStaffShiftSummary {
+  id: string;
+  userId: string;
+  officerName: string;
+  date: string;
+  startTime: string;
+  startKm: number;
 }
 
 export interface FieldOfficerProfile {
@@ -98,10 +132,12 @@ export interface FieldOfficerProfile {
   zone: string;
   status: OfficerStatus;
   petrolRatePerKm: number;
-  currentLocation: LatLng & {
-    updatedAt: string;
-    speedKmh: number;
-  };
+  currentLocation:
+    | (LatLng & {
+        updatedAt: string;
+        speedKmh: number;
+      })
+    | null;
   routeTrail: RouteBreadcrumb[];
 }
 
@@ -133,11 +169,12 @@ export interface Farmer {
   taluka: string;
   district: string;
   soilType: SoilType;
-  gpsLocation: LatLng;
+  gpsLocation: LatLng | null;
   plots: VineyardPlot[];
   createdByUserId?: string;
   createdByName?: string;
   createdAt: string;
+  syncedAt?: string;
 }
 
 export interface PlotVisitSnapshot {
@@ -165,12 +202,15 @@ export interface FarmerVisit {
   visitType: VisitType;
   checkInTime: string;
   checkOutTime: string | null;
+  syncedAt?: string;
   status?: 'In Progress' | 'Completed';
-  gpsLocation: LatLng;
+  gpsLocation: LatLng | null;
   plotsInspected: PlotVisitSnapshot[];
   notes: string;
+  photoId?: string;
   photoDataUrl?: string;
   photoFileName?: string;
+  photoDriveLink?: string;
 }
 
 export interface FieldExpense {
@@ -182,11 +222,18 @@ export interface FieldExpense {
   amountInr: number;
   distanceKm?: number;
   ratePerKm?: number;
+  billPhotoId?: string;
   billPhotoDataUrl?: string;
   billFileName?: string;
+  billDriveLink?: string;
   notes: string;
-  status: 'Submitted' | 'Approved';
+  status: 'Submitted' | 'Approved' | 'Rejected';
+  decisionReason?: string;
+  decidedByUserId?: string;
+  decidedByName?: string;
+  decidedAt?: string;
   createdAt: string;
+  syncedAt?: string;
 }
 
 export interface SheetWebhookConfig {
@@ -194,6 +241,7 @@ export interface SheetWebhookConfig {
   lastAutoSyncAt: string | null;
   lastSyncStatus: 'Idle' | 'Synced' | 'Error';
   lastError?: string;
+  pendingSheetRetry?: boolean;
   lastUsersSyncAt?: string | null;
   lastUsersSyncStatus?: 'Idle' | 'Synced' | 'Error';
   lastUsersSyncError?: string;
@@ -204,6 +252,7 @@ export interface UserFieldWorkspace {
   currentUser: UserAccount;
   profile: FieldOfficerProfile;
   shifts: DayShiftRecord[];
+  otherActiveShifts?: ActiveStaffShiftSummary[];
   farmers: Farmer[];
   visits: FarmerVisit[];
   expenses: FieldExpense[];

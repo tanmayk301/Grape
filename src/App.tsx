@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import type {
   DayShiftRecord,
   ExpenseCategory,
@@ -7,6 +7,7 @@ import type {
   FieldExpense,
   FieldOfficerProfile,
   GeneratedCredential,
+  LatLng,
   PlotVisitSnapshot,
   SheetWebhookConfig,
   SoilType,
@@ -18,17 +19,29 @@ import type {
 } from './types/fieldForce';
 import {
   clearLegacyDemoCache,
-  clearWorkspaceCache,
+  clearPersistedSession,
+  dismissNeedsAttentionItem,
   enqueueOfflineAction,
-  getOfflineQueueCount,
+  loadNeedsAttention,
   loadOfflineQueue,
+  loadPersistedSession,
   loadWorkspaceCache,
   mergePunchOutIntoQueue,
+  queueOfflineExpenseDeletion,
   replayOfflineQueue,
-  saveOfflineQueue,
+  retryNeedsAttentionItem,
+  savePersistedSession,
   saveWorkspaceCache,
+  updateActiveVisitInQueue,
+  type NeedsAttentionItem,
+  type OfflineAction,
 } from './utils/offlineSync';
-import {WifiOff, RefreshCw} from 'lucide-react';
+import {
+  captureDeviceGps,
+  createClientId,
+  getIstDateString,
+} from './utils/formatters';
+import {AlertTriangle, RefreshCw, WifiOff, X} from 'lucide-react';
 import {TopBar, type AppTab} from './components/TopBar';
 import {OverviewView} from './components/OverviewView';
 import {FarmerRegistryView} from './components/FarmerRegistryView';
@@ -48,11 +61,6 @@ class ApiValidationError extends Error {
   }
 }
 
-/**
- * Safely parses JSON from an API response without throwing WebKit/iOS Safari's
- * "The string did not match the expected pattern" when an HTML fallback or
- * proxy page is returned.
- */
 async function safeParseJson<T>(res: Response): Promise<T | null> {
   try {
     const contentType = res.headers.get('content-type') || '';
@@ -70,19 +78,16 @@ async function safeParseJson<T>(res: Response): Promise<T | null> {
 }
 
 export default function App() {
-  // Auth state — session token is kept strictly in React memory (never localStorage)
   const [checkingAuth, setCheckingAuth] = useState(true);
-  const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
-  const [adminEmail, setAdminEmail] = useState('Tanmayk301@gmail.com');
-  const [sheetUsersError, setSheetUsersError] = useState<string | undefined>(
-    undefined
-  );
+  const [adminConfigured, setAdminConfigured] = useState(true);
+  const [dbError, setDbError] = useState<string | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
 
   const [workspace, setWorkspace] = useState<UserFieldWorkspace | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [storageError, setStorageError] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<AppTab>('overview');
   const [logVisitOpen, setLogVisitOpen] = useState(false);
@@ -98,12 +103,21 @@ export default function App() {
     credentials: GeneratedCredential[];
   } | null>(null);
 
-  // Silent Automatic Offline & Sync Queue State
+  // Offline & Needs Attention state
   const [browserOnline, setBrowserOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
   const [syncingOffline, setSyncingOffline] = useState(false);
   const [pendingOfflineCount, setPendingOfflineCount] = useState(0);
+  const [needsAttention, setNeedsAttention] = useState<NeedsAttentionItem[]>([]);
+  const [attentionModalOpen, setAttentionModalOpen] = useState(false);
+  const [editingAttentionId, setEditingAttentionId] = useState<string | null>(null);
+  const [editingAttentionDraft, setEditingAttentionDraft] = useState('');
+  const [attentionEditError, setAttentionEditError] = useState<string | null>(null);
+
+  // In-memory photo cache (loaded only when user opens a photo)
+  const photoCacheRef = useRef<Map<string, string>>(new Map());
+  const syncInFlightRef = useRef(false);
 
   useEffect(() => {
     clearLegacyDemoCache();
@@ -117,33 +131,6 @@ export default function App() {
     };
   }, []);
 
-  // Check whether first-time Admin setup is required on initial load
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const res = await fetch('/api/auth/status');
-        const data = await safeParseJson<{
-          needsAdminSetup?: boolean;
-          adminEmail?: string;
-          sheetUsersError?: string;
-        }>(res);
-        if (active && data) {
-          setNeedsAdminSetup(Boolean(data.needsAdminSetup));
-          if (data.adminEmail) setAdminEmail(data.adminEmail);
-          setSheetUsersError(data.sheetUsersError);
-        }
-      } catch {
-        // Leave default sign-in screen available
-      } finally {
-        if (active) setCheckingAuth(false);
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, []);
-
   const authHeaders = useCallback(
     (includeJson = true): HeadersInit => {
       const headers: Record<string, string> = {};
@@ -154,29 +141,47 @@ export default function App() {
     [authToken]
   );
 
-  const handleSessionExpired = useCallback(() => {
-    const uid = currentUser?.id;
+  // Logout NEVER deletes unsynced IndexedDB queue or needsAttention items (B3)
+  const clearActiveSessionOnly = useCallback(async () => {
+    photoCacheRef.current.clear();
     setAuthToken(null);
     setCurrentUser(null);
     setWorkspace(null);
     setActiveTab('overview');
     setLogVisitOpen(false);
     setRegisterFarmerOpen(false);
-    clearWorkspaceCache(uid);
-  }, [currentUser?.id]);
+    setAttentionModalOpen(false);
+    await clearPersistedSession().catch(() => undefined);
+  }, []);
 
   const updateAndCacheWorkspace = useCallback(
     (updater: (prev: UserFieldWorkspace | null) => UserFieldWorkspace | null) => {
       setWorkspace((prev) => {
         const next = updater(prev);
         if (next && next.currentUser?.id) {
-          saveWorkspaceCache(next.currentUser.id, next);
+          void saveWorkspaceCache(next.currentUser.id, next).catch((err) => {
+            setStorageError(
+              err instanceof Error
+                ? err.message
+                : 'Unable to save offline data on this device.'
+            );
+          });
         }
         return next;
       });
     },
     []
   );
+
+  const refreshQueueCounts = useCallback(async (uid: string) => {
+    const [q, att] = await Promise.all([
+      loadOfflineQueue(uid),
+      loadNeedsAttention(uid),
+    ]);
+    setPendingOfflineCount(q.length);
+    setNeedsAttention(att);
+    return {queue: q, attention: att};
+  }, []);
 
   const fetchWorkspace = useCallback(
     async (tokenOverride?: string, userIdOverride?: string) => {
@@ -186,37 +191,65 @@ export default function App() {
       setLoading(true);
       setError(null);
       try {
-        if (uid && navigator.onLine) {
-          const pending = loadOfflineQueue(uid);
-          if (pending.length > 0) {
-            await replayOfflineQueue(uid, pending, token);
+        if (uid) {
+          await refreshQueueCounts(uid);
+          if (navigator.onLine && !syncInFlightRef.current) {
+            syncInFlightRef.current = true;
+            setSyncingOffline(true);
+            try {
+              const replay = await replayOfflineQueue(uid, token);
+              setPendingOfflineCount(replay.remaining.length);
+              setNeedsAttention(replay.needsAttention);
+              if (replay.sessionExpired) {
+                await clearActiveSessionOnly();
+                return;
+              }
+            } finally {
+              syncInFlightRef.current = false;
+              setSyncingOffline(false);
+            }
           }
-          setPendingOfflineCount(getOfflineQueueCount(uid));
         }
+
         const res = await fetch('/api/me', {
           headers: {Authorization: `Bearer ${token}`},
         });
         if (res.status === 401) {
-          handleSessionExpired();
+          await clearActiveSessionOnly();
           return;
         }
         if (!res.ok) {
-          throw new Error(`Unable to load workspace (${res.status})`);
+          const errData = await safeParseJson<{error?: string}>(res);
+          throw new Error(
+            errData?.error || `Unable to load workspace (${res.status})`
+          );
         }
         const data = await safeParseJson<UserFieldWorkspace>(res);
         if (!data || !data.profile || !Array.isArray(data.farmers)) {
           throw new Error('Invalid workspace response');
         }
-        saveWorkspaceCache(data.currentUser.id, data);
+        await saveWorkspaceCache(data.currentUser.id, data).catch((err) => {
+          setStorageError(
+            err instanceof Error
+              ? err.message
+              : 'Unable to cache workspace offline.'
+          );
+        });
+        await savePersistedSession({
+          token,
+          user: data.currentUser,
+          savedAt: new Date().toISOString(),
+        }).catch(() => undefined);
         setCurrentUser(data.currentUser);
         setWorkspace(data);
-        setPendingOfflineCount(getOfflineQueueCount(data.currentUser.id));
+        setDbError(null);
+        await refreshQueueCounts(data.currentUser.id);
       } catch (err) {
         if (uid) {
-          const cached = loadWorkspaceCache(uid);
+          const cached = await loadWorkspaceCache(uid);
           if (cached) {
             setWorkspace(cached);
-            setPendingOfflineCount(getOfflineQueueCount(uid));
+            await refreshQueueCounts(uid);
             return;
           }
         }
@@ -227,44 +260,58 @@ export default function App() {
         setLoading(false);
       }
     },
-    [authToken, currentUser?.id, handleSessionExpired]
+    [authToken, currentUser?.id, clearActiveSessionOnly, refreshQueueCounts]
   );
 
-  const handleSetupAdmin = useCallback(
-    async (password: string) => {
-      const res = await fetch('/api/auth/setup', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({password}),
-      });
-      const data = await safeParseJson<{
-        token?: string;
-        user?: UserAccount;
-        generatedCredentials?: GeneratedCredential[];
-        error?: string;
-      }>(res);
-      if (!res.ok || !data?.token || !data?.user) {
-        throw new Error(data?.error || 'Unable to complete admin setup.');
+  // Restore 7-day persisted session (works offline!) & check server status
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const persisted = await loadPersistedSession();
+        if (persisted && active) {
+          setAuthToken(persisted.token);
+          setCurrentUser(persisted.user);
+          const cached = await loadWorkspaceCache(persisted.user.id);
+          if (cached && active) {
+            setWorkspace(cached);
+          }
+          await refreshQueueCounts(persisted.user.id);
+          if (active) setCheckingAuth(false);
+          if (navigator.onLine) {
+            void fetchWorkspace(persisted.token, persisted.user.id);
+          }
+          return;
+        }
+
+        if (navigator.onLine) {
+          const res = await fetch('/api/auth/status');
+          const data = await safeParseJson<{
+            adminConfigured?: boolean;
+            dbError?: string | null;
+          }>(res);
+          if (active) {
+            if (!res.ok) {
+              setDbError(
+                data?.dbError ||
+                  'Database is currently unavailable. Please check Firestore access.'
+              );
+            } else if (data) {
+              setAdminConfigured(data.adminConfigured !== false);
+              setDbError(data.dbError || null);
+            }
+          }
+        }
+      } catch {
+        // Offline with no saved session — show Sign In screen
+      } finally {
+        if (active) setCheckingAuth(false);
       }
-      setNeedsAdminSetup(false);
-      setAuthToken(data.token);
-      setCurrentUser(data.user);
-      setActiveTab('overview');
-      await fetchWorkspace(data.token, data.user.id);
-      if (data.generatedCredentials && data.generatedCredentials.length > 0) {
-        setCredentialsModal({
-          title: 'Team Temporary Passwords Generated',
-          credentials: data.generatedCredentials,
-        });
-      }
-      return {
-        token: data.token,
-        user: data.user,
-        generatedCredentials: data.generatedCredentials || [],
-      };
-    },
-    [fetchWorkspace]
-  );
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleLogin = useCallback(
     async (identifier: string, password: string) => {
@@ -281,9 +328,15 @@ export default function App() {
       if (!res.ok || !data?.token || !data?.user) {
         throw new Error(data?.error || 'Invalid login details.');
       }
+      await savePersistedSession({
+        token: data.token,
+        user: data.user,
+        savedAt: new Date().toISOString(),
+      }).catch(() => undefined);
       setAuthToken(data.token);
       setCurrentUser(data.user);
       setActiveTab('overview');
+      setDbError(null);
       await fetchWorkspace(data.token, data.user.id);
       return {token: data.token, user: data.user};
     },
@@ -292,88 +345,160 @@ export default function App() {
 
   const handleLogout = useCallback(async () => {
     try {
-      await fetch('/api/auth/logout', {method: 'POST'});
+      if (navigator.onLine && authToken) {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: {Authorization: `Bearer ${authToken}`},
+        });
+      }
     } catch {
-      // Clear local session regardless
+      // Clear local session regardless; keep unsynced IndexedDB queue safe
     }
-    handleSessionExpired();
-  }, [handleSessionExpired]);
+    await clearActiveSessionOnly();
+  }, [authToken, clearActiveSessionOnly]);
 
   const handleSyncOfflineQueue = useCallback(async () => {
-    if (!navigator.onLine || syncingOffline || !authToken || !currentUser) return;
-    const currentQueue = loadOfflineQueue(currentUser.id);
-    setPendingOfflineCount(currentQueue.length);
-    if (currentQueue.length === 0) return;
+    if (!navigator.onLine || syncInFlightRef.current || !authToken || !currentUser) {
+      return;
+    }
+    const q = await loadOfflineQueue(currentUser.id);
+    setPendingOfflineCount(q.length);
+    if (q.length === 0) return;
+
+    syncInFlightRef.current = true;
     setSyncingOffline(true);
     try {
-      const {remaining} = await replayOfflineQueue(
-        currentUser.id,
-        currentQueue,
-        authToken
-      );
-      setPendingOfflineCount(remaining.length);
+      const replay = await replayOfflineQueue(currentUser.id, authToken);
+      setPendingOfflineCount(replay.remaining.length);
+      setNeedsAttention(replay.needsAttention);
+      if (replay.sessionExpired) {
+        await clearActiveSessionOnly();
+        return;
+      }
       const res = await fetch('/api/me', {
         headers: {Authorization: `Bearer ${authToken}`},
       });
       if (res.status === 401) {
-        handleSessionExpired();
+        await clearActiveSessionOnly();
         return;
       }
       if (res.ok) {
         const fresh = await safeParseJson<UserFieldWorkspace>(res);
         if (fresh && fresh.profile && Array.isArray(fresh.farmers)) {
-          saveWorkspaceCache(currentUser.id, fresh);
+          await saveWorkspaceCache(currentUser.id, fresh).catch(() => undefined);
           setWorkspace(fresh);
         }
       }
     } catch {
-      // Will retry automatically on next online event or interval
+      // Retry automatically on next online event or interval
     } finally {
+      syncInFlightRef.current = false;
       setSyncingOffline(false);
     }
-  }, [authToken, currentUser, syncingOffline, handleSessionExpired]);
+  }, [authToken, currentUser, clearActiveSessionOnly]);
 
-  // Automatically replay offline records whenever network returns or every 15s
+  // Single-run replay whenever network returns or every 15s
   useEffect(() => {
     if (!authToken || !currentUser) return;
     if (browserOnline) {
       void handleSyncOfflineQueue();
     }
     const timer = window.setInterval(() => {
-      if (navigator.onLine && loadOfflineQueue(currentUser.id).length > 0) {
-        void handleSyncOfflineQueue();
-      }
+      if (!navigator.onLine || syncInFlightRef.current) return;
+      void loadOfflineQueue(currentUser.id).then((q) => {
+        if (q.length > 0) void handleSyncOfflineQueue();
+      });
     }, 15000);
     return () => window.clearInterval(timer);
   }, [authToken, currentUser, browserOnline, handleSyncOfflineQueue]);
+
+  // Lazy-load photo document from server only when user opens it (A2)
+  const handleLoadPhoto = useCallback(
+    async (photoId: string): Promise<string | null> => {
+      const cached = photoCacheRef.current.get(photoId);
+      if (cached) return cached;
+      if (!authToken || !navigator.onLine) return null;
+      const res = await fetch(`/api/photos/${encodeURIComponent(photoId)}`, {
+        headers: {Authorization: `Bearer ${authToken}`},
+      });
+      if (res.status === 401) {
+        await clearActiveSessionOnly();
+        return null;
+      }
+      if (!res.ok) return null;
+      const data = await safeParseJson<{dataUrl?: string}>(res);
+      if (data?.dataUrl) {
+        photoCacheRef.current.set(photoId, data.dataUrl);
+        return data.dataUrl;
+      }
+      return null;
+    },
+    [authToken, clearActiveSessionOnly]
+  );
+
+  const enqueueSafely = useCallback(
+    async (userId: string, action: OfflineAction) => {
+      try {
+        const nextQ = await enqueueOfflineAction(userId, action);
+        setPendingOfflineCount(nextQ.length);
+      } catch (err) {
+        setStorageError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to save this action offline.'
+        );
+        throw err;
+      }
+    },
+    []
+  );
 
   const handleStartDay = useCallback(
     async (payload: {
       startKm: number;
       startPhotoDataUrl?: string;
-      gpsLocation?: {lat: number; lng: number};
+      gpsLocation?: LatLng | null;
     }) => {
       if (!currentUser) return;
+      const nowIso = new Date().toISOString();
+      const shiftId = createClientId('shf');
+      const fullPayload = {
+        id: shiftId,
+        startKm: Math.round(payload.startKm),
+        startTime: nowIso,
+        startPhotoDataUrl: payload.startPhotoDataUrl,
+        gpsLocation: payload.gpsLocation ?? null,
+      };
+
       if (navigator.onLine && authToken) {
         try {
           const res = await fetch('/api/me/shift/start', {
             method: 'POST',
             headers: authHeaders(true),
-            body: JSON.stringify(payload),
+            body: JSON.stringify(fullPayload),
           });
           if (res.status === 401) {
-            handleSessionExpired();
+            await clearActiveSessionOnly();
             throw new ApiValidationError('Session expired. Please sign in again.');
           }
           const data = await safeParseJson<{
             shifts?: DayShiftRecord[];
+            otherActiveShifts?: UserFieldWorkspace['otherActiveShifts'];
             profile?: FieldOfficerProfile;
             error?: string;
           }>(res);
 
           if (res.ok && data?.shifts && data?.profile) {
             updateAndCacheWorkspace((prev) =>
-              prev ? {...prev, shifts: data.shifts!, profile: data.profile!} : prev
+              prev
+                ? {
+                    ...prev,
+                    shifts: data.shifts!,
+                    otherActiveShifts:
+                      data.otherActiveShifts ?? prev.otherActiveShifts,
+                    profile: data.profile!,
+                  }
+                : prev
             );
             return;
           }
@@ -381,25 +506,25 @@ export default function App() {
             throw new ApiValidationError(data.error);
           }
         } catch (err) {
-          if (err instanceof ApiValidationError) {
-            throw err;
-          }
+          if (err instanceof ApiValidationError) throw err;
         }
       }
 
-      const nowIso = new Date().toISOString();
       const offlineShift: DayShiftRecord = {
-        id: `shf-offline-${Date.now()}`,
+        id: shiftId,
         userId: currentUser.id,
         officerName: currentUser.name,
-        date: nowIso.slice(0, 10),
+        date: getIstDateString(nowIso),
         startTime: nowIso,
         endTime: null,
-        startKm: Math.round(payload.startKm),
+        startKm: fullPayload.startKm,
         endKm: null,
         distanceKm: null,
+        startGps: fullPayload.gpsLocation,
         startPhotoDataUrl: payload.startPhotoDataUrl,
         status: 'Active',
+        needsReadingCheck: false,
+        adjustments: [],
       };
       updateAndCacheWorkspace((prev) =>
         prev
@@ -410,64 +535,87 @@ export default function App() {
             }
           : prev
       );
-      const nextQ = enqueueOfflineAction(currentUser.id, {
-        id: `act-${Date.now()}`,
+      await enqueueSafely(currentUser.id, {
+        id: createClientId('act'),
         createdAt: nowIso,
         type: 'START_DAY',
-        label: `Start Day (${Math.round(payload.startKm)} km)`,
-        payload,
+        label: `Start Day (${fullPayload.startKm} km)`,
+        payload: fullPayload,
       });
-      setPendingOfflineCount(nextQ.length);
     },
-    [authToken, authHeaders, currentUser, handleSessionExpired, updateAndCacheWorkspace]
+    [
+      authToken,
+      authHeaders,
+      currentUser,
+      clearActiveSessionOnly,
+      updateAndCacheWorkspace,
+      enqueueSafely,
+    ]
   );
 
   const handleEndDay = useCallback(
     async (payload: {
+      shiftId?: string;
       endKm: number;
       endPhotoDataUrl?: string;
-      gpsLocation?: {lat: number; lng: number};
+      gpsLocation?: LatLng | null;
+      confirmedHighDistance?: boolean;
     }) => {
       if (!currentUser) return;
+      const nowIso = new Date().toISOString();
+      const roundedEnd = Math.round(payload.endKm);
+      const activeOwnShift = workspace?.shifts.find(
+        (s) => s.status === 'Active' && s.userId === currentUser.id
+      );
+      const fullPayload = {
+        shiftId: payload.shiftId || activeOwnShift?.id,
+        endKm: roundedEnd,
+        endTime: nowIso,
+        endPhotoDataUrl: payload.endPhotoDataUrl,
+        gpsLocation: payload.gpsLocation ?? null,
+        confirmedHighDistance: payload.confirmedHighDistance,
+      };
+
       if (navigator.onLine && authToken) {
         try {
           const res = await fetch('/api/me/shift/end', {
             method: 'POST',
             headers: authHeaders(true),
-            body: JSON.stringify(payload),
+            body: JSON.stringify(fullPayload),
           });
           if (res.status === 401) {
-            handleSessionExpired();
+            await clearActiveSessionOnly();
             throw new ApiValidationError('Session expired. Please sign in again.');
           }
           const data = await safeParseJson<{
             shifts?: DayShiftRecord[];
+            otherActiveShifts?: UserFieldWorkspace['otherActiveShifts'];
             profile?: FieldOfficerProfile;
             error?: string;
           }>(res);
 
           if (res.ok && data?.shifts && data?.profile) {
             updateAndCacheWorkspace((prev) =>
-              prev ? {...prev, shifts: data.shifts!, profile: data.profile!} : prev
+              prev
+                ? {
+                    ...prev,
+                    shifts: data.shifts!,
+                    otherActiveShifts:
+                      data.otherActiveShifts ?? prev.otherActiveShifts,
+                    profile: data.profile!,
+                  }
+                : prev
             );
             return;
           }
-          if (
-            res.status === 400 &&
-            data?.error &&
-            !data.error.includes('No active shift')
-          ) {
+          if (res.status === 400 && data?.error) {
             throw new ApiValidationError(data.error);
           }
         } catch (err) {
-          if (err instanceof ApiValidationError) {
-            throw err;
-          }
+          if (err instanceof ApiValidationError) throw err;
         }
       }
 
-      const nowIso = new Date().toISOString();
-      const roundedEnd = Math.round(payload.endKm);
       updateAndCacheWorkspace((prev) => {
         if (!prev) return prev;
         const shifts = prev.shifts.map((s) =>
@@ -477,7 +625,9 @@ export default function App() {
                 endKm: roundedEnd,
                 endTime: nowIso,
                 distanceKm: roundedEnd - s.startKm,
+                endGps: fullPayload.gpsLocation,
                 endPhotoDataUrl: payload.endPhotoDataUrl || s.endPhotoDataUrl,
+                needsReadingCheck: roundedEnd - s.startKm > 300,
                 status: 'Completed' as const,
               }
             : s
@@ -488,16 +638,62 @@ export default function App() {
           profile: {...prev.profile, status: 'Off Duty'},
         };
       });
-      const nextQ = enqueueOfflineAction(currentUser.id, {
-        id: `act-${Date.now()}`,
+      await enqueueSafely(currentUser.id, {
+        id: createClientId('act'),
         createdAt: nowIso,
         type: 'END_DAY',
         label: `End Day (${roundedEnd} km)`,
-        payload,
+        payload: fullPayload,
       });
-      setPendingOfflineCount(nextQ.length);
     },
-    [authToken, authHeaders, currentUser, handleSessionExpired, updateAndCacheWorkspace]
+    [
+      authToken,
+      authHeaders,
+      currentUser,
+      workspace?.shifts,
+      clearActiveSessionOnly,
+      updateAndCacheWorkspace,
+      enqueueSafely,
+    ]
+  );
+
+  const handleAdjustOdometer = useCallback(
+    async (
+      shiftId: string,
+      payload: {startKm?: number; endKm?: number | null; reason: string}
+    ) => {
+      const res = await fetch(
+        `/api/admin/shifts/${encodeURIComponent(shiftId)}/odometer`,
+        {
+          method: 'PATCH',
+          headers: authHeaders(true),
+          body: JSON.stringify(payload),
+        }
+      );
+      if (res.status === 401) {
+        await clearActiveSessionOnly();
+        throw new Error('Session expired. Please sign in again.');
+      }
+      const data = await safeParseJson<{
+        shifts?: DayShiftRecord[];
+        otherActiveShifts?: UserFieldWorkspace['otherActiveShifts'];
+        error?: string;
+      }>(res);
+      if (!res.ok || !data?.shifts) {
+        throw new Error(data?.error || 'Failed to update odometer reading.');
+      }
+      updateAndCacheWorkspace((prev) =>
+        prev
+          ? {
+              ...prev,
+              shifts: data.shifts!,
+              otherActiveShifts:
+                data.otherActiveShifts ?? prev.otherActiveShifts,
+            }
+          : prev
+      );
+    },
+    [authHeaders, clearActiveSessionOnly, updateAndCacheWorkspace]
   );
 
   const handleCreateFarmer = useCallback(
@@ -508,44 +704,51 @@ export default function App() {
       taluka: string;
       district: string;
       soilType: SoilType;
-      gpsLocation: {lat: number; lng: number};
+      gpsLocation: LatLng | null;
       plots: Omit<VineyardPlot, 'id'>[];
     }): Promise<Farmer> => {
       if (!currentUser) {
         throw new Error('Sign in required.');
       }
+      const nowIso = new Date().toISOString();
+      const clientFarmerId = createClientId('frm');
+      const plotsWithIds = payload.plots.map((p) => ({
+        ...p,
+        id: createClientId('plt'),
+      }));
+      const fullPayload = {
+        ...payload,
+        id: clientFarmerId,
+        createdAt: getIstDateString(nowIso),
+        plots: plotsWithIds,
+      };
+
       if (navigator.onLine && authToken) {
         try {
           const res = await fetch('/api/me/farmers', {
             method: 'POST',
             headers: authHeaders(true),
-            body: JSON.stringify(payload),
+            body: JSON.stringify(fullPayload),
           });
           if (res.status === 401) {
-            handleSessionExpired();
+            await clearActiveSessionOnly();
             throw new ApiValidationError('Session expired. Please sign in again.');
           }
-          const created = await safeParseJson<Farmer>(res);
+          const created = await safeParseJson<Farmer & {error?: string}>(res);
           if (res.ok && created && created.id) {
             updateAndCacheWorkspace((prev) =>
               prev ? {...prev, farmers: [created, ...prev.farmers]} : prev
             );
             return created;
           }
-        } catch (err) {
-          if (err instanceof ApiValidationError) {
-            throw err;
+          if (res.status === 400 && created?.error) {
+            throw new ApiValidationError(created.error);
           }
+        } catch (err) {
+          if (err instanceof ApiValidationError) throw err;
         }
       }
 
-      const nowIso = new Date().toISOString();
-      const stamp = Date.now();
-      const clientFarmerId = `frm-${stamp}`;
-      const plotsWithIds = payload.plots.map((p, idx) => ({
-        ...p,
-        id: `plt-${stamp}-${idx}`,
-      }));
       const offlineFarmer: Farmer = {
         id: clientFarmerId,
         farmerName: payload.farmerName,
@@ -557,27 +760,29 @@ export default function App() {
         gpsLocation: payload.gpsLocation,
         createdByUserId: currentUser.id,
         createdByName: currentUser.name,
-        createdAt: nowIso.slice(0, 10),
+        createdAt: fullPayload.createdAt,
         plots: plotsWithIds,
       };
       updateAndCacheWorkspace((prev) =>
         prev ? {...prev, farmers: [offlineFarmer, ...prev.farmers]} : prev
       );
-      const nextQ = enqueueOfflineAction(currentUser.id, {
-        id: `act-${stamp}`,
+      await enqueueSafely(currentUser.id, {
+        id: createClientId('act'),
         createdAt: nowIso,
         type: 'CREATE_FARMER',
         label: `Add Farmer (${payload.farmerName})`,
-        payload: {
-          ...payload,
-          id: clientFarmerId,
-          plots: plotsWithIds,
-        },
+        payload: fullPayload,
       });
-      setPendingOfflineCount(nextQ.length);
       return offlineFarmer;
     },
-    [authToken, authHeaders, currentUser, handleSessionExpired, updateAndCacheWorkspace]
+    [
+      authToken,
+      authHeaders,
+      currentUser,
+      clearActiveSessionOnly,
+      updateAndCacheWorkspace,
+      enqueueSafely,
+    ]
   );
 
   const handleUpdateFarmer = useCallback(
@@ -590,18 +795,25 @@ export default function App() {
       }
     ) => {
       if (!currentUser) return;
+      const bodyWithPlotId = {
+        ...payload,
+        addPlot: payload.addPlot
+          ? {...payload.addPlot, id: createClientId('plt')}
+          : undefined,
+      };
+
       if (navigator.onLine && authToken) {
         try {
           const res = await fetch(`/api/me/farmers/${farmerId}`, {
             method: 'PATCH',
             headers: authHeaders(true),
-            body: JSON.stringify(payload),
+            body: JSON.stringify(bodyWithPlotId),
           });
           if (res.status === 401) {
-            handleSessionExpired();
+            await clearActiveSessionOnly();
             return;
           }
-          const updated = await safeParseJson<Farmer>(res);
+          const updated = await safeParseJson<Farmer & {error?: string}>(res);
           if (res.ok && updated && updated.id) {
             updateAndCacheWorkspace((prev) =>
               prev
@@ -615,8 +827,11 @@ export default function App() {
             );
             return;
           }
-        } catch {
-          // Fall through to silent offline capture
+          if ((res.status === 400 || res.status === 403) && updated?.error) {
+            throw new ApiValidationError(updated.error);
+          }
+        } catch (err) {
+          if (err instanceof ApiValidationError) throw err;
         }
       }
 
@@ -628,15 +843,14 @@ export default function App() {
           farmers: prev.farmers.map((f) => {
             if (f.id !== farmerId) return f;
             let nextPlots = [...f.plots];
-            if (payload.addPlot) {
-              nextPlots.push({
-                ...payload.addPlot,
-                id: `plt-offline-${Date.now()}`,
-              });
+            if (bodyWithPlotId.addPlot) {
+              nextPlots.push(bodyWithPlotId.addPlot as VineyardPlot);
             }
-            if (payload.updatePlot) {
+            if (bodyWithPlotId.updatePlot) {
               nextPlots = nextPlots.map((p) =>
-                p.id === payload.updatePlot!.id ? payload.updatePlot! : p
+                p.id === bodyWithPlotId.updatePlot!.id
+                  ? bodyWithPlotId.updatePlot!
+                  : p
               );
             }
             return {
@@ -647,16 +861,22 @@ export default function App() {
           }),
         };
       });
-      const nextQ = enqueueOfflineAction(currentUser.id, {
-        id: `act-${Date.now()}`,
+      await enqueueSafely(currentUser.id, {
+        id: createClientId('act'),
         createdAt: nowIso,
         type: 'UPDATE_FARMER',
-        label: `Update Farmer Plot (${farmerId})`,
-        payload: {farmerId, body: payload},
+        label: `Update Farmer (${farmerId})`,
+        payload: {farmerId, body: bodyWithPlotId},
       });
-      setPendingOfflineCount(nextQ.length);
     },
-    [authToken, authHeaders, currentUser, handleSessionExpired, updateAndCacheWorkspace]
+    [
+      authToken,
+      authHeaders,
+      currentUser,
+      clearActiveSessionOnly,
+      updateAndCacheWorkspace,
+      enqueueSafely,
+    ]
   );
 
   const hasActiveShift = Boolean(
@@ -670,7 +890,7 @@ export default function App() {
       farmerId: string;
       visitType: VisitType;
       checkInTime: string;
-      gpsLocation: {lat: number; lng: number};
+      gpsLocation: LatLng | null;
       plotsInspected: PlotVisitSnapshot[];
       notes: string;
     }) => {
@@ -681,7 +901,7 @@ export default function App() {
         );
       }
 
-      const clientVisitId = `vis-${Date.now()}`;
+      const clientVisitId = createClientId('vis');
       const bodyPayload = {
         id: clientVisitId,
         farmerId: payload.farmerId,
@@ -702,7 +922,7 @@ export default function App() {
             body: JSON.stringify(bodyPayload),
           });
           if (res.status === 401) {
-            handleSessionExpired();
+            await clearActiveSessionOnly();
             throw new ApiValidationError('Session expired. Please sign in again.');
           }
           const data = await safeParseJson<{
@@ -731,9 +951,7 @@ export default function App() {
             throw new ApiValidationError(data.error);
           }
         } catch (err) {
-          if (err instanceof ApiValidationError) {
-            throw err;
-          }
+          if (err instanceof ApiValidationError) throw err;
         }
       }
 
@@ -762,22 +980,22 @@ export default function App() {
           visits: [offlineVisit, ...prev.visits],
         };
       });
-      const nextQ = enqueueOfflineAction(currentUser.id, {
-        id: `act-${Date.now()}`,
+      await enqueueSafely(currentUser.id, {
+        id: createClientId('act'),
         createdAt: payload.checkInTime,
         type: 'LOG_VISIT',
         label: `Farmer Visit Punch In (${payload.visitType})`,
         payload: bodyPayload,
       });
-      setPendingOfflineCount(nextQ.length);
     },
     [
       authToken,
       authHeaders,
       currentUser,
       hasActiveShift,
-      handleSessionExpired,
+      clearActiveSessionOnly,
       updateAndCacheWorkspace,
+      enqueueSafely,
     ]
   );
 
@@ -789,7 +1007,7 @@ export default function App() {
         photoDataUrl?: string;
         photoFileName?: string;
         plotsInspected?: PlotVisitSnapshot[];
-        gpsLocation?: {lat: number; lng: number};
+        gpsLocation?: LatLng | null;
       }
     ) => {
       if (!currentUser) return;
@@ -825,38 +1043,9 @@ export default function App() {
             }
           : prev
       );
-      const q = loadOfflineQueue(currentUser.id);
-      const idx = q.findIndex(
-        (item) => item.type === 'LOG_VISIT' && item.payload.id === visitId
+      void updateActiveVisitInQueue(currentUser.id, visitId, updates).catch(
+        () => undefined
       );
-      if (idx !== -1 && q[idx].type === 'LOG_VISIT') {
-        const updatedQ = [...q];
-        updatedQ[idx] = {
-          ...q[idx],
-          payload: {
-            ...q[idx].payload,
-            notes:
-              updates.notes !== undefined ? updates.notes : q[idx].payload.notes,
-            photoDataUrl:
-              'photoDataUrl' in updates
-                ? updates.photoDataUrl
-                : q[idx].payload.photoDataUrl,
-            photoFileName:
-              'photoFileName' in updates
-                ? updates.photoFileName
-                : q[idx].payload.photoFileName,
-            plotsInspected:
-              updates.plotsInspected !== undefined
-                ? updates.plotsInspected
-                : q[idx].payload.plotsInspected,
-            gpsLocation:
-              updates.gpsLocation !== undefined
-                ? updates.gpsLocation
-                : q[idx].payload.gpsLocation,
-          },
-        };
-        saveOfflineQueue(currentUser.id, updatedQ);
-      }
     },
     [currentUser, updateAndCacheWorkspace]
   );
@@ -869,32 +1058,20 @@ export default function App() {
         photoDataUrl?: string;
         photoFileName?: string;
         plotsInspected?: PlotVisitSnapshot[];
-        gpsLocation?: {lat: number; lng: number};
+        gpsLocation?: LatLng | null;
       }
     ) => {
       if (!currentUser) return;
       const outIso = new Date().toISOString();
-      const gpsLocation =
-        details?.gpsLocation ||
-        (await new Promise<{lat: number; lng: number} | undefined>((resolve) => {
-          if (!navigator.geolocation) {
-            resolve(undefined);
-            return;
-          }
-          navigator.geolocation.getCurrentPosition(
-            (pos) =>
-              resolve({
-                lat: Number(pos.coords.latitude.toFixed(5)),
-                lng: Number(pos.coords.longitude.toFixed(5)),
-              }),
-            () => resolve(undefined),
-            {enableHighAccuracy: true, timeout: 4000}
-          );
-        }));
+      let gpsLocation: LatLng | null | undefined = details?.gpsLocation;
+      if (gpsLocation === undefined) {
+        const result = await captureDeviceGps(4500);
+        gpsLocation = result.location;
+      }
 
       const patchBody = {
         checkOutTime: outIso,
-        gpsLocation,
+        gpsLocation: gpsLocation ?? null,
         notes: details?.notes,
         photoDataUrl: details?.photoDataUrl,
         photoFileName: details?.photoFileName,
@@ -909,7 +1086,7 @@ export default function App() {
             body: JSON.stringify(patchBody),
           });
           if (res.status === 401) {
-            handleSessionExpired();
+            await clearActiveSessionOnly();
             throw new ApiValidationError('Session expired. Please sign in again.');
           }
           const data = await safeParseJson<{
@@ -938,10 +1115,11 @@ export default function App() {
             setActiveTab('overview');
             return;
           }
-        } catch (err) {
-          if (err instanceof ApiValidationError) {
-            throw err;
+          if (res.status === 400 && data?.error) {
+            throw new ApiValidationError(data.error);
           }
+        } catch (err) {
+          if (err instanceof ApiValidationError) throw err;
         }
       }
 
@@ -999,25 +1177,35 @@ export default function App() {
                     details?.plotsInspected && details.plotsInspected.length > 0
                       ? details.plotsInspected
                       : v.plotsInspected,
-                  gpsLocation: gpsLocation || v.gpsLocation,
+                  gpsLocation: gpsLocation ?? v.gpsLocation,
                 }
               : v
           ),
         };
       });
-      const nextQ = mergePunchOutIntoQueue(currentUser.id, {
-        visitId,
-        checkOutTime: outIso,
-        gpsLocation,
-        notes: details?.notes,
-        photoDataUrl: details?.photoDataUrl,
-        photoFileName: details?.photoFileName,
-        plotsInspected: details?.plotsInspected,
-      });
+      const nextQ = await mergePunchOutIntoQueue(
+        currentUser.id,
+        createClientId('act'),
+        {
+          visitId,
+          checkOutTime: outIso,
+          gpsLocation: gpsLocation ?? null,
+          notes: details?.notes,
+          photoDataUrl: details?.photoDataUrl,
+          photoFileName: details?.photoFileName,
+          plotsInspected: details?.plotsInspected,
+        }
+      );
       setPendingOfflineCount(nextQ.length);
       setActiveTab('overview');
     },
-    [authToken, authHeaders, currentUser, handleSessionExpired, updateAndCacheWorkspace]
+    [
+      authToken,
+      authHeaders,
+      currentUser,
+      clearActiveSessionOnly,
+      updateAndCacheWorkspace,
+    ]
   );
 
   const handleCreateExpense = useCallback(
@@ -1026,21 +1214,35 @@ export default function App() {
       category: ExpenseCategory;
       amountInr: number;
       distanceKm?: number;
-      ratePerKm?: number;
       billPhotoDataUrl?: string;
       billFileName?: string;
       notes: string;
     }) => {
       if (!currentUser) return;
+      const nowIso = new Date().toISOString();
+      const clientExpenseId = createClientId('exp');
+      // Petrol rate is calculated strictly on the server from user's profile rate
+      const fullPayload = {
+        id: clientExpenseId,
+        date: payload.date,
+        category: payload.category,
+        amountInr: payload.amountInr,
+        distanceKm: payload.distanceKm,
+        billPhotoDataUrl: payload.billPhotoDataUrl,
+        billFileName: payload.billFileName,
+        notes: payload.notes,
+        createdAt: nowIso,
+      };
+
       if (navigator.onLine && authToken) {
         try {
           const res = await fetch('/api/me/expenses', {
             method: 'POST',
             headers: authHeaders(true),
-            body: JSON.stringify(payload),
+            body: JSON.stringify(fullPayload),
           });
           if (res.status === 401) {
-            handleSessionExpired();
+            await clearActiveSessionOnly();
             return;
           }
           const data = await safeParseJson<FieldExpense & {error?: string}>(res);
@@ -1050,21 +1252,29 @@ export default function App() {
             );
             return;
           }
-        } catch {
-          // Fall through to local capture
+          if (res.status === 400 && data?.error) {
+            throw new ApiValidationError(data.error);
+          }
+        } catch (err) {
+          if (err instanceof ApiValidationError) throw err;
         }
       }
 
-      const nowIso = new Date().toISOString();
+      const rate = currentUser.petrolRatePerKm || 4.5;
+      const computedAmount =
+        payload.category === 'Petrol Allowance' && payload.distanceKm
+          ? Math.round(payload.distanceKm * rate)
+          : Math.round(payload.amountInr);
+
       const offlineExpense: FieldExpense = {
-        id: `exp-offline-${Date.now()}`,
+        id: clientExpenseId,
         userId: currentUser.id,
         officerName: currentUser.name,
         date: payload.date,
         category: payload.category,
-        amountInr: payload.amountInr,
+        amountInr: computedAmount,
         distanceKm: payload.distanceKm,
-        ratePerKm: payload.ratePerKm,
+        ratePerKm: payload.category === 'Petrol Allowance' ? rate : undefined,
         billPhotoDataUrl: payload.billPhotoDataUrl,
         billFileName: payload.billFileName,
         notes: payload.notes,
@@ -1074,30 +1284,63 @@ export default function App() {
       updateAndCacheWorkspace((prev) =>
         prev ? {...prev, expenses: [offlineExpense, ...prev.expenses]} : prev
       );
-      const nextQ = enqueueOfflineAction(currentUser.id, {
-        id: `act-${Date.now()}`,
+      await enqueueSafely(currentUser.id, {
+        id: createClientId('act'),
         createdAt: nowIso,
         type: 'CREATE_EXPENSE',
-        label: `Expense (${payload.category} · ₹${payload.amountInr})`,
-        payload,
+        label: `Expense (${payload.category} · ₹${computedAmount})`,
+        payload: fullPayload,
       });
-      setPendingOfflineCount(nextQ.length);
     },
-    [authToken, authHeaders, currentUser, handleSessionExpired, updateAndCacheWorkspace]
+    [
+      authToken,
+      authHeaders,
+      currentUser,
+      clearActiveSessionOnly,
+      updateAndCacheWorkspace,
+      enqueueSafely,
+    ]
   );
 
   const handleDeleteExpense = useCallback(
     async (expenseId: string) => {
-      if (navigator.onLine && authToken && !expenseId.startsWith('exp-offline-')) {
+      if (!currentUser) return;
+      let deletedOnServer = false;
+      if (navigator.onLine && authToken) {
         try {
-          await fetch(`/api/me/expenses/${expenseId}`, {
-            method: 'DELETE',
-            headers: authHeaders(false),
-          });
-        } catch {
-          // Proceed with local removal
+          const res = await fetch(
+            `/api/me/expenses/${encodeURIComponent(expenseId)}`,
+            {
+              method: 'DELETE',
+              headers: authHeaders(false),
+            }
+          );
+          if (res.status === 401) {
+            await clearActiveSessionOnly();
+            return;
+          }
+          if (res.status === 403) {
+            const errData = await safeParseJson<{error?: string}>(res);
+            throw new ApiValidationError(
+              errData?.error || 'Approved expense claims cannot be deleted.'
+            );
+          }
+          if (res.ok) deletedOnServer = true;
+        } catch (err) {
+          if (err instanceof ApiValidationError) throw err;
         }
       }
+
+      if (!deletedOnServer) {
+        const nextQ = await queueOfflineExpenseDeletion(
+          currentUser.id,
+          expenseId,
+          createClientId('act'),
+          new Date().toISOString()
+        );
+        setPendingOfflineCount(nextQ.length);
+      }
+
       updateAndCacheWorkspace((prev) =>
         prev
           ? {
@@ -1107,7 +1350,43 @@ export default function App() {
           : prev
       );
     },
-    [authToken, authHeaders, updateAndCacheWorkspace]
+    [authToken, authHeaders, currentUser, clearActiveSessionOnly, updateAndCacheWorkspace]
+  );
+
+  const handleExpenseDecision = useCallback(
+    async (
+      expenseId: string,
+      status: 'Approved' | 'Rejected',
+      reason?: string
+    ) => {
+      const res = await fetch(
+        `/api/admin/expenses/${encodeURIComponent(expenseId)}/decision`,
+        {
+          method: 'PATCH',
+          headers: authHeaders(true),
+          body: JSON.stringify({status, reason}),
+        }
+      );
+      if (res.status === 401) {
+        await clearActiveSessionOnly();
+        throw new Error('Session expired. Please sign in again.');
+      }
+      const data = await safeParseJson<FieldExpense & {error?: string}>(res);
+      if (!res.ok || !data?.id) {
+        throw new Error(data?.error || 'Unable to save expense decision.');
+      }
+      updateAndCacheWorkspace((prev) =>
+        prev
+          ? {
+              ...prev,
+              expenses: prev.expenses.map((e) =>
+                e.id === expenseId ? data : e
+              ),
+            }
+          : prev
+      );
+    },
+    [authHeaders, clearActiveSessionOnly, updateAndCacheWorkspace]
   );
 
   const handleSaveSheetWebhookUrl = useCallback(
@@ -1118,7 +1397,7 @@ export default function App() {
         body: JSON.stringify({appsScriptUrl}),
       });
       if (res.status === 401) {
-        handleSessionExpired();
+        await clearActiveSessionOnly();
         throw new Error('Session expired. Please sign in again.');
       }
       const data = await safeParseJson<{
@@ -1132,7 +1411,7 @@ export default function App() {
         prev ? {...prev, sheetWebhookConfig: data.sheetWebhookConfig} : prev
       );
     },
-    [authHeaders, handleSessionExpired, updateAndCacheWorkspace]
+    [authHeaders, clearActiveSessionOnly, updateAndCacheWorkspace]
   );
 
   const handleSyncSheetNow = useCallback(
@@ -1143,7 +1422,7 @@ export default function App() {
         body: JSON.stringify({appsScriptUrl}),
       });
       if (res.status === 401) {
-        handleSessionExpired();
+        await clearActiveSessionOnly();
         throw new Error('Session expired. Please sign in again.');
       }
       const data = await safeParseJson<{
@@ -1153,7 +1432,7 @@ export default function App() {
       }>(res);
       if (!res.ok || !data?.sheetWebhookConfig) {
         throw new Error(
-          data?.error || 'Failed to push data to "Grape Monitoring" Apps Script.'
+          data?.error || 'Failed to push data to Apps Script.'
         );
       }
       updateAndCacheWorkspace((prev) =>
@@ -1166,7 +1445,7 @@ export default function App() {
           : prev
       );
     },
-    [authHeaders, handleSessionExpired, updateAndCacheWorkspace]
+    [authHeaders, clearActiveSessionOnly, updateAndCacheWorkspace]
   );
 
   const handleSyncUsersFromSheet = useCallback(async () => {
@@ -1175,7 +1454,7 @@ export default function App() {
       headers: authHeaders(false),
     });
     if (res.status === 401) {
-      handleSessionExpired();
+      await clearActiveSessionOnly();
       throw new Error('Session expired. Please sign in again.');
     }
     const data = await safeParseJson<{
@@ -1185,19 +1464,22 @@ export default function App() {
       error?: string;
     }>(res);
     if (!res.ok || !data?.users) {
-      throw new Error(data?.error || 'Unable to sync Users tab from Google Sheets.');
+      throw new Error(
+        data?.error || 'Unable to sync Users tab from Google Sheets.'
+      );
     }
     updateAndCacheWorkspace((prev) =>
       prev
         ? {
             ...prev,
             users: data.users,
-            sheetWebhookConfig: data.sheetWebhookConfig ?? prev.sheetWebhookConfig,
+            sheetWebhookConfig:
+              data.sheetWebhookConfig ?? prev.sheetWebhookConfig,
           }
         : prev
     );
     return data.syncedCount || 0;
-  }, [authHeaders, handleSessionExpired, updateAndCacheWorkspace]);
+  }, [authHeaders, clearActiveSessionOnly, updateAndCacheWorkspace]);
 
   // Admin Team Management Handlers
   const handleCreateUser = useCallback(
@@ -1214,7 +1496,7 @@ export default function App() {
         body: JSON.stringify(payload),
       });
       if (res.status === 401) {
-        handleSessionExpired();
+        await clearActiveSessionOnly();
         throw new Error('Session expired. Please sign in again.');
       }
       const data = await safeParseJson<{
@@ -1230,7 +1512,7 @@ export default function App() {
       );
       return data.generatedCredential;
     },
-    [authHeaders, handleSessionExpired, updateAndCacheWorkspace]
+    [authHeaders, clearActiveSessionOnly, updateAndCacheWorkspace]
   );
 
   const handleResetPassword = useCallback(
@@ -1241,7 +1523,7 @@ export default function App() {
         body: JSON.stringify({}),
       });
       if (res.status === 401) {
-        handleSessionExpired();
+        await clearActiveSessionOnly();
         throw new Error('Session expired. Please sign in again.');
       }
       const data = await safeParseJson<{
@@ -1257,7 +1539,7 @@ export default function App() {
       );
       return data.generatedCredential;
     },
-    [authHeaders, handleSessionExpired, updateAndCacheWorkspace]
+    [authHeaders, clearActiveSessionOnly, updateAndCacheWorkspace]
   );
 
   const handleToggleUserActive = useCallback(
@@ -1268,7 +1550,7 @@ export default function App() {
         body: JSON.stringify({active}),
       });
       if (res.status === 401) {
-        handleSessionExpired();
+        await clearActiveSessionOnly();
         return;
       }
       const data = await safeParseJson<{users?: UserAccount[]; error?: string}>(
@@ -1281,7 +1563,7 @@ export default function App() {
         prev ? {...prev, users: data.users} : prev
       );
     },
-    [authHeaders, handleSessionExpired, updateAndCacheWorkspace]
+    [authHeaders, clearActiveSessionOnly, updateAndCacheWorkspace]
   );
 
   const handleDeleteUser = useCallback(
@@ -1291,7 +1573,7 @@ export default function App() {
         headers: authHeaders(false),
       });
       if (res.status === 401) {
-        handleSessionExpired();
+        await clearActiveSessionOnly();
         return;
       }
       const data = await safeParseJson<{users?: UserAccount[]; error?: string}>(
@@ -1304,7 +1586,7 @@ export default function App() {
         prev ? {...prev, users: data.users} : prev
       );
     },
-    [authHeaders, handleSessionExpired, updateAndCacheWorkspace]
+    [authHeaders, clearActiveSessionOnly, updateAndCacheWorkspace]
   );
 
   const handleClearOperationalData = useCallback(async () => {
@@ -1313,7 +1595,7 @@ export default function App() {
       headers: authHeaders(false),
     });
     if (res.status === 401) {
-      handleSessionExpired();
+      await clearActiveSessionOnly();
       return;
     }
     const data = await safeParseJson<UserFieldWorkspace & {error?: string}>(res);
@@ -1321,15 +1603,46 @@ export default function App() {
       throw new Error(data?.error || 'Failed to clear operational data.');
     }
     if (currentUser?.id) {
-      saveWorkspaceCache(currentUser.id, data);
+      await saveWorkspaceCache(currentUser.id, data).catch(() => undefined);
     }
     setWorkspace(data);
-  }, [authHeaders, currentUser?.id, handleSessionExpired]);
+  }, [authHeaders, currentUser?.id, clearActiveSessionOnly]);
+
+  const handleRetryAttention = useCallback(
+    async (item: NeedsAttentionItem, modifiedAction?: OfflineAction) => {
+      if (!currentUser) return;
+      const result = await retryNeedsAttentionItem(
+        currentUser.id,
+        item.action.id,
+        modifiedAction
+      );
+      setNeedsAttention(result.needsAttention);
+      setPendingOfflineCount(result.queue.length);
+      setEditingAttentionId(null);
+      setEditingAttentionDraft('');
+      setAttentionEditError(null);
+      if (navigator.onLine) {
+        void handleSyncOfflineQueue();
+      }
+    },
+    [currentUser, handleSyncOfflineQueue]
+  );
+
+  const handleDismissAttention = useCallback(
+    async (actionId: string) => {
+      if (!currentUser) return;
+      const next = await dismissNeedsAttentionItem(currentUser.id, actionId);
+      setNeedsAttention(next);
+    },
+    [currentUser]
+  );
 
   if (checkingAuth) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center">
-        <div className="text-sm font-medium text-slate-600">Loading VitiForce...</div>
+        <div className="text-sm font-medium text-slate-600">
+          Loading VitiForce...
+        </div>
       </div>
     );
   }
@@ -1337,10 +1650,8 @@ export default function App() {
   if (!authToken || !currentUser) {
     return (
       <AuthScreen
-        needsAdminSetup={needsAdminSetup}
-        adminEmail={adminEmail}
-        sheetUsersError={sheetUsersError}
-        onSetupAdmin={handleSetupAdmin}
+        adminConfigured={adminConfigured}
+        dbError={dbError}
         onLogin={handleLogin}
       />
     );
@@ -1381,6 +1692,37 @@ export default function App() {
         }}
         onLogout={handleLogout}
       />
+
+      {storageError && (
+        <div className="border-b bg-rose-50 border-rose-200 text-rose-900 px-4 py-2 text-xs font-medium flex items-center justify-center gap-2">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span>{storageError}</span>
+          <button
+            type="button"
+            onClick={() => setStorageError(null)}
+            className="ml-2 underline cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {needsAttention.length > 0 && (
+        <div className="border-b bg-rose-50 border-rose-200 text-rose-900 px-4 py-2 text-xs font-medium flex items-center justify-center gap-3">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span>
+            Needs attention: {needsAttention.length} record
+            {needsAttention.length === 1 ? '' : 's'} could not sync.
+          </span>
+          <button
+            type="button"
+            onClick={() => setAttentionModalOpen(true)}
+            className="underline font-semibold cursor-pointer"
+          >
+            Review &amp; Resend
+          </button>
+        </div>
+      )}
 
       {(!browserOnline || pendingOfflineCount > 0) && (
         <div
@@ -1461,14 +1803,18 @@ export default function App() {
             {activeTab === 'overview' && (
               <OverviewView
                 profile={workspace.profile}
+                currentUserId={currentUser.id}
                 isAdmin={isAdmin}
                 shifts={workspace.shifts}
+                otherActiveShifts={workspace.otherActiveShifts || []}
                 farmers={workspace.farmers}
                 visits={workspace.visits}
                 expenses={workspace.expenses}
                 sheetWebhookConfig={workspace.sheetWebhookConfig}
                 onStartDay={handleStartDay}
                 onEndDay={handleEndDay}
+                onAdjustOdometer={handleAdjustOdometer}
+                onLoadPhoto={handleLoadPhoto}
                 onSaveSheetWebhookUrl={handleSaveSheetWebhookUrl}
                 onSyncSheetNow={handleSyncSheetNow}
                 onNavigateTab={setActiveTab}
@@ -1483,6 +1829,8 @@ export default function App() {
             {activeTab === 'farmers' && (
               <FarmerRegistryView
                 farmers={workspace.farmers}
+                currentUserId={currentUser.id}
+                isAdmin={isAdmin}
                 hasActiveShift={hasActiveShift}
                 onOpenRegisterFarmer={() => {
                   setReturnToVisitAfterRegister(false);
@@ -1500,16 +1848,20 @@ export default function App() {
               <VisitHistoryView
                 visits={workspace.visits}
                 onPunchOutVisit={handlePunchOutVisit}
+                onLoadPhoto={handleLoadPhoto}
               />
             )}
 
             {activeTab === 'expenses' && (
               <ExpensesView
                 profile={workspace.profile}
+                isAdmin={isAdmin}
                 shifts={workspace.shifts}
                 expenses={workspace.expenses}
                 onCreateExpense={handleCreateExpense}
                 onDeleteExpense={handleDeleteExpense}
+                onExpenseDecision={handleExpenseDecision}
+                onLoadPhoto={handleLoadPhoto}
               />
             )}
 
@@ -1574,6 +1926,146 @@ export default function App() {
                 credentials={credentialsModal.credentials}
                 onClose={() => setCredentialsModal(null)}
               />
+            )}
+
+            {attentionModalOpen && (
+              <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+                <div className="bg-white rounded-xl border border-slate-200 shadow-xl w-full max-w-lg max-h-[85vh] overflow-y-auto">
+                  <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between sticky top-0 bg-white">
+                    <div>
+                      <h2 className="text-base font-semibold text-slate-900">
+                        Needs Attention ({needsAttention.length})
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        These records were kept safely on your phone. Correct and
+                        resend them.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAttentionModalOpen(false)}
+                      className="p-1.5 text-slate-500 hover:bg-slate-100 rounded-lg cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="p-5 space-y-3">
+                    {needsAttention.length === 0 ? (
+                      <p className="text-xs text-slate-500 text-center py-6">
+                        No failed records remaining.
+                      </p>
+                    ) : (
+                      needsAttention.map((item) => {
+                        const isEditing = editingAttentionId === item.action.id;
+                        return (
+                          <div
+                            key={item.action.id}
+                            className="p-3.5 rounded-lg border border-rose-200 bg-rose-50/40 space-y-2"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div>
+                                <div className="text-xs font-semibold text-slate-900">
+                                  {item.action.label}
+                                </div>
+                                <div className="text-[11px] text-rose-700 mt-0.5">
+                                  Reason: {item.reason}
+                                </div>
+                              </div>
+                              <span className="text-[10px] font-medium text-slate-500 shrink-0">
+                                {item.action.type}
+                              </span>
+                            </div>
+
+                            {isEditing ? (
+                              <div className="space-y-2">
+                                <textarea
+                                  rows={6}
+                                  value={editingAttentionDraft}
+                                  onChange={(e) =>
+                                    setEditingAttentionDraft(e.target.value)
+                                  }
+                                  className="w-full p-2 text-[11px] font-mono bg-white border border-slate-300 rounded-md"
+                                />
+                                {attentionEditError && (
+                                  <p className="text-[11px] text-rose-700">
+                                    {attentionEditError}
+                                  </p>
+                                )}
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      try {
+                                        const parsedPayload = JSON.parse(
+                                          editingAttentionDraft
+                                        );
+                                        const modified: OfflineAction = {
+                                          ...item.action,
+                                          payload: parsedPayload,
+                                        } as OfflineAction;
+                                        void handleRetryAttention(item, modified);
+                                      } catch {
+                                        setAttentionEditError(
+                                          'Invalid JSON format.'
+                                        );
+                                      }
+                                    }}
+                                    className="px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-medium cursor-pointer"
+                                  >
+                                    Save &amp; Resend
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingAttentionId(null);
+                                      setAttentionEditError(null);
+                                    }}
+                                    className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-700 cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="flex flex-wrap items-center gap-2 pt-1">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRetryAttention(item)}
+                                  className="px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-[11px] font-medium cursor-pointer"
+                                >
+                                  Resend
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingAttentionId(item.action.id);
+                                    setEditingAttentionDraft(
+                                      JSON.stringify(item.action.payload, null, 2)
+                                    );
+                                    setAttentionEditError(null);
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-[11px] font-medium text-slate-700 cursor-pointer"
+                                >
+                                  Edit &amp; Resend
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleDismissAttention(item.action.id)
+                                  }
+                                  className="px-3 py-1.5 rounded-lg text-[11px] font-medium text-rose-700 hover:bg-rose-100 cursor-pointer ml-auto"
+                                >
+                                  Discard
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              </div>
             )}
           </>
         ) : null}

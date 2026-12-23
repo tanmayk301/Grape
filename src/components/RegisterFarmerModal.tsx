@@ -4,10 +4,16 @@ import {
   EXPORT_GRADE_OPTIONS,
   type ExportGrade,
   type Farmer,
+  type LatLng,
   type SoilType,
   type VineyardPlot,
 } from '../types/fieldForce';
-import {addDaysToIsoDate, daysBetween} from '../utils/formatters';
+import {
+  addDaysToIsoDate,
+  captureDeviceGps,
+  daysBetween,
+  formatGpsText,
+} from '../utils/formatters';
 
 interface RegisterFarmerModalProps {
   open: boolean;
@@ -19,7 +25,7 @@ interface RegisterFarmerModalProps {
     taluka: string;
     district: string;
     soilType: SoilType;
-    gpsLocation: {lat: number; lng: number};
+    gpsLocation: LatLng | null;
     plots: Omit<VineyardPlot, 'id'>[];
   }) => Promise<Farmer>;
   onRegistered?: (farmer: Farmer) => void;
@@ -46,17 +52,12 @@ const SOIL_TYPE_OPTIONS: SoilType[] = [
 function createDefaultPlot(index: number): Omit<VineyardPlot, 'id'> {
   return {
     plotCode: `PLT-P${index}`,
-    plotName:
-      index === 1
-        ? 'Plot 1 · North Block'
-        : index === 2
-        ? 'Plot 2 · Roadside Block'
-        : `Plot ${index} · Block ${index}`,
+    plotName: '',
     varietyName: 'Thompson Seedless',
-    acreage: index === 1 ? 3.0 : 2.0,
+    acreage: 0,
     numberOfPlants: 0,
-    plantationAgeYears: index === 1 ? 5 : 4,
-    dateOfPruning: '2026-09-25',
+    plantationAgeYears: 0,
+    dateOfPruning: '',
     maturityDays: undefined,
     dateOfHarvest: '',
     stage: '',
@@ -65,7 +66,7 @@ function createDefaultPlot(index: number): Omit<VineyardPlot, 'id'> {
     expectedHarvestYieldMt: 0,
     procuredQtyKg: 0,
     brixLevel: 0,
-    exportGrade: index === 2 ? 'Russia Grade' : 'EU Grade',
+    exportGrade: 'EU Grade',
   };
 }
 
@@ -84,12 +85,31 @@ export function RegisterFarmerModal({
   const [newPlots, setNewPlots] = useState<Omit<VineyardPlot, 'id'>[]>([
     createDefaultPlot(1),
   ]);
+  const [gpsLocation, setGpsLocation] = useState<LatLng | null>(null);
+  const [gpsStatus, setGpsStatus] = useState<string>('Acquiring phone GPS...');
+  const [capturingGps, setCapturingGps] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const runGpsCapture = async () => {
+    setCapturingGps(true);
+    setGpsStatus('Acquiring phone GPS...');
+    const res = await captureDeviceGps(10000);
+    setGpsLocation(res.location);
+    setGpsStatus(
+      res.location
+        ? `Live GPS captured (${formatGpsText(res.location)})`
+        : res.error || 'GPS not captured'
+    );
+    setCapturingGps(false);
+  };
 
   useEffect(() => {
     if (open) {
       setSubmitError(null);
+      void runGpsCapture();
+    } else {
+      setGpsLocation(null);
     }
   }, [open]);
 
@@ -112,20 +132,18 @@ export function RegisterFarmerModal({
       const created = await onCreateFarmer({
         farmerName: farmerName.trim(),
         mobile: mobile.trim(),
-        village: village.trim() || 'Niphad',
-        taluka: taluka.trim() || 'Niphad',
-        district: district.trim() || 'Nashik',
+        village: village.trim() || 'Unknown Village',
+        taluka: taluka.trim(),
+        district: district.trim(),
         soilType,
-        gpsLocation: {
-          lat: Number((20.12 + (Math.random() - 0.5) * 0.08).toFixed(5)),
-          lng: Number((73.96 + (Math.random() - 0.5) * 0.12).toFixed(5)),
-        },
+        gpsLocation,
         plots: newPlots,
       });
 
       setFarmerName('');
       setMobile('');
       setVillage('');
+      setGpsLocation(null);
       setNewPlots([createDefaultPlot(1)]);
       if (onRegistered) {
         onRegistered(created);
@@ -249,6 +267,26 @@ export function RegisterFarmerModal({
             </div>
           </div>
 
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="space-y-0.5">
+              <div className="font-semibold text-slate-800">
+                Phone GPS Location:{' '}
+                <span className="font-mono font-normal text-slate-700">
+                  {formatGpsText(gpsLocation)}
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-500">{gpsStatus}</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void runGpsCapture()}
+              disabled={capturingGps}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 cursor-pointer disabled:opacity-50"
+            >
+              {capturingGps ? 'Capturing...' : 'Capture GPS Again'}
+            </button>
+          </div>
+
           <div className="pt-4 border-t border-slate-200">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
               <div>
@@ -321,6 +359,7 @@ export function RegisterFarmerModal({
                       <input
                         type="text"
                         value={p.plotName}
+                        placeholder="e.g. North Block"
                         onChange={(e) => {
                           const val = e.target.value;
                           setNewPlots((prev) =>

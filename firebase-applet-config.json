@@ -3,6 +3,7 @@
   "appId": "1:802311769868:web:b07a90f468fb5e0ffbc329",
   "apiKey": "AIzaSyB7wE1AZkWYEJcMhU6alHc4nFZaleUQNqw",
   "authDomain": "gen-lang-client-0364944220.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-vitiforcegrapeex-8023d3b1-ee76-426f-bdc3-fbd00da24ef2",
   "storageBucket": "gen-lang-client-0364944220.firebasestorage.app",
   "messagingSenderId": "802311769868",
   "measurementId": "",

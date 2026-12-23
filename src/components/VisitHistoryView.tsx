@@ -1,11 +1,17 @@
 import {useMemo, useState} from 'react';
 import {Camera, ChevronDown, ChevronRight, LogOut, MapPin, Search} from 'lucide-react';
 import type {FarmerVisit, VisitType} from '../types/fieldForce';
-import {formatVisitDuration} from '../utils/formatters';
+import {
+  formatGpsText,
+  formatIstDateShort,
+  formatIstTime,
+  formatVisitDuration,
+} from '../utils/formatters';
 
 interface VisitHistoryViewProps {
   visits: FarmerVisit[];
   onPunchOutVisit: (visitId: string) => Promise<void>;
+  onLoadPhoto?: (photoId: string) => Promise<string | null>;
 }
 
 const VISIT_TYPES: ('ALL' | VisitType)[] = [
@@ -17,13 +23,18 @@ const VISIT_TYPES: ('ALL' | VisitType)[] = [
   'Export Lot Procurement',
 ];
 
-export function VisitHistoryView({visits, onPunchOutVisit}: VisitHistoryViewProps) {
+export function VisitHistoryView({
+  visits,
+  onPunchOutVisit,
+  onLoadPhoto,
+}: VisitHistoryViewProps) {
   const [search, setSearch] = useState('');
   const [visitTypeFilter, setVisitTypeFilter] = useState<'ALL' | VisitType>('ALL');
   const [expandedVisitId, setExpandedVisitId] = useState<string | null>(
     visits[0]?.id || null
   );
   const [punchingOutId, setPunchingOutId] = useState<string | null>(null);
+  const [loadingPhotoId, setLoadingPhotoId] = useState<string | null>(null);
   const [previewPhoto, setPreviewPhoto] = useState<{
     title: string;
     url: string;
@@ -171,30 +182,19 @@ export function VisitHistoryView({visits, onPunchOutVisit}: VisitHistoryViewProp
                       )}
                       <div className="text-right min-w-[140px]">
                         <div className="text-xs font-mono tabular-nums text-slate-800">
-                          {new Date(visit.checkInTime).toLocaleDateString('en-IN', {
-                            day: '2-digit',
-                            month: 'short',
-                          })}{' '}
-                          · In{' '}
-                          {new Date(visit.checkInTime).toLocaleTimeString([], {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
+                          {formatIstDateShort(visit.checkInTime)} · In{' '}
+                          {formatIstTime(visit.checkInTime)}
                         </div>
                         <div className="text-[11px] font-mono tabular-nums text-slate-500">
                           {visit.checkOutTime
-                            ? `Out ${new Date(visit.checkOutTime).toLocaleTimeString([], {
-                                hour: '2-digit',
-                                minute: '2-digit',
-                              })}${duration ? ` · ${duration}` : ''}`
+                            ? `Out ${formatIstTime(visit.checkOutTime)}${
+                                duration ? ` · ${duration}` : ''
+                              }`
                             : 'In Progress'}
                         </div>
                         <div className="text-[11px] font-mono tabular-nums text-slate-400 inline-flex items-center gap-1 justify-end">
                           <MapPin className="w-3 h-3" />
-                          <span>
-                            {visit.gpsLocation.lat.toFixed(3)},{' '}
-                            {visit.gpsLocation.lng.toFixed(3)}
-                          </span>
+                          <span>{formatGpsText(visit.gpsLocation, 4)}</span>
                         </div>
                       </div>
                     </div>
@@ -202,6 +202,14 @@ export function VisitHistoryView({visits, onPunchOutVisit}: VisitHistoryViewProp
 
                   {isExpanded && (
                     <div className="px-5 pb-5 pt-2 bg-slate-50/70 border-t border-slate-100 space-y-3">
+                      {visit.officerName && (
+                        <p className="text-xs text-slate-500">
+                          Officer:{' '}
+                          <span className="font-medium text-slate-800">
+                            {visit.officerName}
+                          </span>
+                        </p>
+                      )}
                       {visit.notes && (
                         <p className="text-xs text-slate-700 leading-relaxed">
                           <span className="font-semibold text-slate-900">
@@ -211,25 +219,49 @@ export function VisitHistoryView({visits, onPunchOutVisit}: VisitHistoryViewProp
                         </p>
                       )}
 
-                      {visit.photoDataUrl && (
+                      {(visit.photoDataUrl || visit.photoId) && (
                         <div className="flex items-center gap-3">
                           <button
                             type="button"
-                            onClick={() =>
-                              setPreviewPhoto({
-                                title: `${visit.farmerName} · Visit Photo`,
-                                url: visit.photoDataUrl!,
-                              })
-                            }
-                            className="inline-flex items-center gap-2 p-1.5 pr-3 rounded-lg bg-white border border-slate-200 hover:border-emerald-500 text-xs font-medium text-slate-700 cursor-pointer"
+                            disabled={loadingPhotoId === visit.id}
+                            onClick={async () => {
+                              if (visit.photoDataUrl) {
+                                setPreviewPhoto({
+                                  title: `${visit.farmerName} · Visit Photo`,
+                                  url: visit.photoDataUrl,
+                                });
+                                return;
+                              }
+                              if (visit.photoId && onLoadPhoto) {
+                                setLoadingPhotoId(visit.id);
+                                try {
+                                  const url = await onLoadPhoto(visit.photoId);
+                                  if (url) {
+                                    setPreviewPhoto({
+                                      title: `${visit.farmerName} · Visit Photo`,
+                                      url,
+                                    });
+                                  }
+                                } finally {
+                                  setLoadingPhotoId(null);
+                                }
+                              }
+                            }}
+                            className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-white border border-slate-200 hover:border-emerald-500 text-xs font-medium text-slate-700 cursor-pointer disabled:opacity-50"
                           >
-                            <img
-                              src={visit.photoDataUrl}
-                              alt={`Visit photo for ${visit.farmerName}`}
-                              className="w-12 h-9 object-cover rounded"
-                            />
+                            {visit.photoDataUrl && (
+                              <img
+                                src={visit.photoDataUrl}
+                                alt={`Visit photo for ${visit.farmerName}`}
+                                className="w-10 h-8 object-cover rounded"
+                              />
+                            )}
                             <Camera className="w-3.5 h-3.5 text-emerald-700" />
-                            <span>View Visit Photo</span>
+                            <span>
+                              {loadingPhotoId === visit.id
+                                ? 'Loading Photo...'
+                                : 'View Visit Photo'}
+                            </span>
                           </button>
                         </div>
                       )}

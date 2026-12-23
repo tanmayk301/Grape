@@ -1,25 +1,35 @@
-import {useEffect, useMemo, useState, type ChangeEvent, type FormEvent} from 'react';
+import {useMemo, useState, type ChangeEvent, type FormEvent} from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   Calendar,
   Camera,
+  Edit3,
   Gauge,
   LogOut,
   Play,
   Settings,
   Square,
+  Users,
 } from 'lucide-react';
 import type {
+  ActiveStaffShiftSummary,
   DayShiftRecord,
   Farmer,
   FarmerVisit,
   FieldExpense,
   FieldOfficerProfile,
+  LatLng,
   SheetWebhookConfig,
 } from '../types/fieldForce';
 import {
+  captureDeviceGps,
   compressImageFileToDataUrl,
+  formatIstDateTime,
+  formatIstTime,
   formatVisitDuration,
+  getIstDateString,
+  getIstMonthString,
 } from '../utils/formatters';
 import {getOfficerAvatar} from '../utils/officerAvatars';
 import {SheetSetupModal} from './SheetSetupModal';
@@ -27,8 +37,10 @@ import type {AppTab} from './TopBar';
 
 interface OverviewViewProps {
   profile: FieldOfficerProfile;
+  currentUserId: string;
   isAdmin: boolean;
   shifts: DayShiftRecord[];
+  otherActiveShifts?: ActiveStaffShiftSummary[];
   farmers: Farmer[];
   visits: FarmerVisit[];
   expenses: FieldExpense[];
@@ -36,13 +48,20 @@ interface OverviewViewProps {
   onStartDay: (payload: {
     startKm: number;
     startPhotoDataUrl?: string;
-    gpsLocation?: {lat: number; lng: number};
+    gpsLocation?: LatLng | null;
   }) => Promise<void>;
   onEndDay: (payload: {
+    shiftId?: string;
     endKm: number;
     endPhotoDataUrl?: string;
-    gpsLocation?: {lat: number; lng: number};
+    gpsLocation?: LatLng | null;
+    confirmedHighDistance?: boolean;
   }) => Promise<void>;
+  onAdjustOdometer?: (
+    shiftId: string,
+    payload: {startKm?: number; endKm?: number | null; reason: string}
+  ) => Promise<void>;
+  onLoadPhoto?: (photoId: string) => Promise<string | null>;
   onSaveSheetWebhookUrl: (appsScriptUrl: string) => Promise<void>;
   onSyncSheetNow: (appsScriptUrl: string) => Promise<void>;
   onNavigateTab: (tab: AppTab) => void;
@@ -50,92 +69,121 @@ interface OverviewViewProps {
   onPunchOutVisit: (visitId: string) => Promise<void>;
 }
 
+const HIGH_DISTANCE_THRESHOLD_KM = 300;
+
 export function OverviewView({
   profile,
+  currentUserId,
   isAdmin,
   shifts,
+  otherActiveShifts = [],
   visits,
   sheetWebhookConfig,
   onStartDay,
   onEndDay,
+  onAdjustOdometer,
+  onLoadPhoto,
   onSaveSheetWebhookUrl,
   onSyncSheetNow,
   onNavigateTab,
   onPunchOutVisit,
 }: OverviewViewProps) {
+  // Strictly show ONLY the logged-in user's own shift in the Home odometer card (E1)
+  const myShifts = useMemo(
+    () =>
+      shifts.filter((s) => !s.userId || s.userId === currentUserId),
+    [shifts, currentUserId]
+  );
+
   const activeShift = useMemo(
-    () => shifts.find((s) => s.status === 'Active') || null,
-    [shifts]
+    () => myShifts.find((s) => s.status === 'Active') || null,
+    [myShifts]
   );
 
-  const lastCompletedShift = useMemo(
-    () => shifts.find((s) => s.status === 'Completed') || null,
-    [shifts]
-  );
-
-  // Dashboard Visit Scope Toggle: Today Visits vs Month Visits
+  // Dashboard Visit Scope Toggle: Today Visits vs Month Visits (IST timezone)
   const [visitPeriod, setVisitPeriod] = useState<'today' | 'month'>('today');
 
-  const [startKmInput, setStartKmInput] = useState<string>(() =>
-    lastCompletedShift?.endKm != null ? String(lastCompletedShift.endKm) : ''
-  );
+  // Never pre-fill Start Day or End Day reading (E2)
+  const [startKmInput, setStartKmInput] = useState<string>('');
   const [startPhotoDataUrl, setStartPhotoDataUrl] = useState<string | undefined>(
     undefined
   );
-  const [endKmInput, setEndKmInput] = useState<string>(() =>
-    activeShift ? String(activeShift.startKm + 42) : ''
-  );
+  const [endKmInput, setEndKmInput] = useState<string>('');
   const [endPhotoDataUrl, setEndPhotoDataUrl] = useState<string | undefined>(
     undefined
   );
+  const [highDistanceConfirmKm, setHighDistanceConfirmKm] = useState<number | null>(
+    null
+  );
   const [shiftError, setShiftError] = useState<string | null>(null);
   const [submittingShift, setSubmittingShift] = useState(false);
+
   const [previewModalPhoto, setPreviewModalPhoto] = useState<{
     title: string;
     url: string;
   } | null>(null);
+  const [loadingPhotoId, setLoadingPhotoId] = useState<string | null>(null);
+
   const [sheetSetupOpen, setSheetSetupOpen] = useState(false);
   const [punchingOutVisitId, setPunchingOutVisitId] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (activeShift) {
-      setEndKmInput((prev) => {
-        const parsed = Number(prev);
-        if (!prev || Number.isNaN(parsed) || parsed < activeShift.startKm) {
-          return String(activeShift.startKm);
-        }
-        return prev;
-      });
-    } else if (lastCompletedShift?.endKm != null) {
-      setStartKmInput(String(lastCompletedShift.endKm));
-    }
-  }, [activeShift, lastCompletedShift]);
+  // Admin odometer edit modal state (E2)
+  const [editingShift, setEditingShift] = useState<DayShiftRecord | null>(null);
+  const [editStartKm, setEditStartKm] = useState('');
+  const [editEndKm, setEditEndKm] = useState('');
+  const [editReason, setEditReason] = useState('');
+  const [editError, setEditError] = useState<string | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
 
-  // Reference "today" date string (YYYY-MM-DD) and "month" prefix (YYYY-MM)
-  const referenceDateStr = useMemo(() => {
-    if (activeShift?.date) return activeShift.date;
-    const nowIsoDate = new Date().toISOString().slice(0, 10);
-    return nowIsoDate;
-  }, [activeShift]);
-
-  const referenceMonthPrefix = useMemo(
-    () => referenceDateStr.slice(0, 7),
-    [referenceDateStr]
-  );
+  const referenceDateStr = useMemo(() => getIstDateString(), []);
+  const referenceMonthPrefix = useMemo(() => getIstMonthString(), []);
 
   const todayVisits = useMemo(
     () =>
-      visits.filter((v) => v.checkInTime.slice(0, 10) === referenceDateStr),
+      visits.filter(
+        (v) => getIstDateString(v.checkInTime) === referenceDateStr
+      ),
     [visits, referenceDateStr]
   );
 
   const monthVisits = useMemo(
     () =>
-      visits.filter((v) => v.checkInTime.slice(0, 7) === referenceMonthPrefix),
+      visits.filter(
+        (v) => getIstMonthString(v.checkInTime) === referenceMonthPrefix
+      ),
     [visits, referenceMonthPrefix]
   );
 
   const periodVisits = visitPeriod === 'today' ? todayVisits : monthVisits;
+
+  const flaggedShifts = useMemo(
+    () => shifts.filter((s) => s.needsReadingCheck || (s.adjustments?.length || 0) > 0),
+    [shifts]
+  );
+
+  const openPhoto = async (
+    title: string,
+    inlineUrl?: string,
+    photoId?: string
+  ) => {
+    if (inlineUrl) {
+      setPreviewModalPhoto({title, url: inlineUrl});
+      return;
+    }
+    if (photoId && onLoadPhoto) {
+      setLoadingPhotoId(photoId);
+      try {
+        const url = await onLoadPhoto(photoId);
+        if (url) {
+          setPreviewModalPhoto({title, url});
+        } else {
+          setShiftError('Photo is unavailable offline or could not be loaded.');
+        }
+      } finally {
+        setLoadingPhotoId(null);
+      }
+    }
+  };
 
   const handleStartPhotoChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -161,27 +209,13 @@ export function OverviewView({
     }
   };
 
-  const getDeviceGpsSilent = (): Promise<{lat: number; lng: number} | undefined> => {
-    return new Promise((resolve) => {
-      if (!navigator.geolocation) {
-        resolve(undefined);
-        return;
-      }
-      navigator.geolocation.getCurrentPosition(
-        (pos) =>
-          resolve({
-            lat: Number(pos.coords.latitude.toFixed(5)),
-            lng: Number(pos.coords.longitude.toFixed(5)),
-          }),
-        () => resolve(undefined),
-        {enableHighAccuracy: true, timeout: 4000}
-      );
-    });
-  };
-
   const handleStartDaySubmit = async (e: FormEvent) => {
     e.preventDefault();
     setShiftError(null);
+    if (!startKmInput.trim()) {
+      setShiftError('Enter your starting odometer KM reading.');
+      return;
+    }
     const km = Number(startKmInput);
     if (Number.isNaN(km) || km < 0) {
       setShiftError('Enter a valid starting odometer KM.');
@@ -193,12 +227,40 @@ export function OverviewView({
     }
     setSubmittingShift(true);
     try {
-      const gpsLocation = await getDeviceGpsSilent();
-      await onStartDay({startKm: km, startPhotoDataUrl, gpsLocation});
-      setEndKmInput(String(km));
+      const gpsResult = await captureDeviceGps(4500);
+      await onStartDay({
+        startKm: km,
+        startPhotoDataUrl,
+        gpsLocation: gpsResult.location,
+      });
+      setStartKmInput('');
+      setEndKmInput('');
       setStartPhotoDataUrl(undefined);
     } catch (err) {
       setShiftError(err instanceof Error ? err.message : 'Unable to start day.');
+    } finally {
+      setSubmittingShift(false);
+    }
+  };
+
+  const submitEndDay = async (km: number, confirmedHighDistance: boolean) => {
+    if (!activeShift) return;
+    setSubmittingShift(true);
+    setShiftError(null);
+    try {
+      const gpsResult = await captureDeviceGps(4500);
+      await onEndDay({
+        shiftId: activeShift.id,
+        endKm: km,
+        endPhotoDataUrl,
+        gpsLocation: gpsResult.location,
+        confirmedHighDistance,
+      });
+      setEndKmInput('');
+      setEndPhotoDataUrl(undefined);
+      setHighDistanceConfirmKm(null);
+    } catch (err) {
+      setShiftError(err instanceof Error ? err.message : 'Unable to end day.');
     } finally {
       setSubmittingShift(false);
     }
@@ -208,6 +270,10 @@ export function OverviewView({
     e.preventDefault();
     if (!activeShift) return;
     setShiftError(null);
+    if (!endKmInput.trim()) {
+      setShiftError('Enter your actual End Day odometer reading.');
+      return;
+    }
     const km = Number(endKmInput);
     if (Number.isNaN(km) || km < activeShift.startKm) {
       setShiftError(
@@ -219,17 +285,12 @@ export function OverviewView({
       setShiftError('Please attach or capture the End Day odometer photograph.');
       return;
     }
-    setSubmittingShift(true);
-    try {
-      const gpsLocation = await getDeviceGpsSilent();
-      await onEndDay({endKm: km, endPhotoDataUrl, gpsLocation});
-      setStartKmInput(String(Math.round(km)));
-      setEndPhotoDataUrl(undefined);
-    } catch (err) {
-      setShiftError(err instanceof Error ? err.message : 'Unable to end day.');
-    } finally {
-      setSubmittingShift(false);
+    const distance = Math.round(km) - activeShift.startKm;
+    if (distance > HIGH_DISTANCE_THRESHOLD_KM) {
+      setHighDistanceConfirmKm(km);
+      return;
     }
+    await submitEndDay(km, false);
   };
 
   const handlePunchOut = async (visitId: string) => {
@@ -238,6 +299,44 @@ export function OverviewView({
       await onPunchOutVisit(visitId);
     } finally {
       setPunchingOutVisitId(null);
+    }
+  };
+
+  const handleSaveAdjustment = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingShift || !onAdjustOdometer) return;
+    setEditError(null);
+    const reason = editReason.trim();
+    if (!reason) {
+      setEditError('Enter a reason for correcting this odometer reading.');
+      return;
+    }
+    const nextStart = Number(editStartKm);
+    if (!Number.isFinite(nextStart) || nextStart < 0) {
+      setEditError('Enter a valid Start KM.');
+      return;
+    }
+    const nextEnd =
+      editEndKm.trim() === '' ? null : Number(editEndKm);
+    if (nextEnd !== null && (!Number.isFinite(nextEnd) || nextEnd < nextStart)) {
+      setEditError('End KM must be greater than or equal to Start KM.');
+      return;
+    }
+    setSavingEdit(true);
+    try {
+      await onAdjustOdometer(editingShift.id, {
+        startKm: nextStart,
+        endKm: nextEnd,
+        reason,
+      });
+      setEditingShift(null);
+      setEditReason('');
+    } catch (err) {
+      setEditError(
+        err instanceof Error ? err.message : 'Unable to save correction.'
+      );
+    } finally {
+      setSavingEdit(false);
     }
   };
 
@@ -251,7 +350,7 @@ export function OverviewView({
 
   return (
     <div className="space-y-6">
-      {/* Field Executive Header with Subtle Gear Icon for Google Sheet Setup (Admin only) */}
+      {/* Header with Admin-only Google Sheet Settings Gear */}
       <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="flex items-center gap-3.5">
           {avatar ? (
@@ -285,9 +384,9 @@ export function OverviewView({
             <button
               type="button"
               onClick={() => setSheetSetupOpen(true)}
-              title='Configure "Grape Monitoring" Google Sheet Auto-Sync & Map Script'
+              title="Configure Google Sheet Auto-Sync"
               className="ml-1 p-2 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
-              aria-label='Configure "Grape Monitoring" Google Sheet Auto-Sync'
+              aria-label="Configure Google Sheet Auto-Sync"
             >
               <Settings className="w-4 h-4" />
             </button>
@@ -295,14 +394,14 @@ export function OverviewView({
         </div>
       </section>
 
-      {/* Start Day / End Day KM Odometer Card (Active Shift Control Only) */}
+      {/* My Daily Odometer Shift Card (ONLY logged-in user's own shift) */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <Gauge className="w-4 h-4 text-emerald-800 shrink-0" />
             <div>
               <h2 className="text-sm font-semibold text-slate-900">
-                Daily Odometer · Start Day / End Day KM &amp; Photo
+                My Daily Odometer · Start Day / End Day KM &amp; Photo
               </h2>
               <p className="text-xs text-slate-500">
                 Start Day odometer reading is required before logging farmer visits.
@@ -333,29 +432,28 @@ export function OverviewView({
                     {activeShift.startKm.toLocaleString('en-IN')} km
                   </div>
                   <div className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5">
-                    {new Date(activeShift.startTime).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
+                    {formatIstDateTime(activeShift.startTime)}
                   </div>
                 </div>
-                {activeShift.startPhotoDataUrl && (
+                {(activeShift.startPhotoDataUrl || activeShift.startPhotoId) && (
                   <button
                     type="button"
+                    disabled={loadingPhotoId === activeShift.startPhotoId}
                     onClick={() =>
-                      setPreviewModalPhoto({
-                        title: `Start Day Odometer (${activeShift.startKm} km)`,
-                        url: activeShift.startPhotoDataUrl!,
-                      })
+                      void openPhoto(
+                        `Start Day Odometer (${activeShift.startKm} km)`,
+                        activeShift.startPhotoDataUrl,
+                        activeShift.startPhotoId
+                      )
                     }
-                    className="shrink-0 group cursor-pointer"
-                    title="View Start Odometer Photo"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:border-emerald-600 text-xs font-medium text-slate-700 cursor-pointer disabled:opacity-50"
                   >
-                    <img
-                      src={activeShift.startPhotoDataUrl}
-                      alt="Start odometer"
-                      className="w-14 h-11 object-cover rounded border border-slate-300 group-hover:border-emerald-600"
-                    />
+                    <Camera className="w-3.5 h-3.5 text-emerald-700" />
+                    <span>
+                      {loadingPhotoId === activeShift.startPhotoId
+                        ? 'Loading...'
+                        : 'View Start Photo'}
+                    </span>
                   </button>
                 )}
               </div>
@@ -374,7 +472,11 @@ export function OverviewView({
                     min={activeShift.startKm}
                     required
                     value={endKmInput}
-                    onChange={(e) => setEndKmInput(e.target.value)}
+                    placeholder="Enter actual closing KM"
+                    onChange={(e) => {
+                      setEndKmInput(e.target.value);
+                      setHighDistanceConfirmKm(null);
+                    }}
                     className="w-full px-3 py-2 min-h-[42px] text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
                   />
                 </div>
@@ -416,10 +518,45 @@ export function OverviewView({
                     className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
                   >
                     <Square className="w-3.5 h-3.5 shrink-0" />
-                    <span>{submittingShift ? 'Ending Shift...' : 'End Day & Save Photo'}</span>
+                    <span>
+                      {submittingShift ? 'Ending Shift...' : 'End Day & Save Photo'}
+                    </span>
                   </button>
                 </div>
               </div>
+
+              {highDistanceConfirmKm !== null && (
+                <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900 space-y-2.5">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <div>
+                      <strong>High distance detected:</strong>{' '}
+                      {Math.round(highDistanceConfirmKm) - activeShift.startKm} km
+                      (over {HIGH_DISTANCE_THRESHOLD_KM} km). It will be marked{' '}
+                      <strong>&ldquo;Check reading&rdquo;</strong> for Admin review.
+                      Are you sure this closing reading ({Math.round(highDistanceConfirmKm)} km)
+                      is correct?
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={submittingShift}
+                      onClick={() => void submitEndDay(highDistanceConfirmKm, true)}
+                      className="px-3.5 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      Yes, Confirm &amp; End Day
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHighDistanceConfirmKm(null)}
+                      className="px-3.5 py-1.5 rounded-lg border border-amber-300 bg-white text-amber-900 text-xs font-medium cursor-pointer"
+                    >
+                      Edit Reading
+                    </button>
+                  </div>
+                </div>
+              )}
             </form>
           ) : (
             <form onSubmit={handleStartDaySubmit} className="space-y-3">
@@ -438,7 +575,7 @@ export function OverviewView({
                     required
                     value={startKmInput}
                     onChange={(e) => setStartKmInput(e.target.value)}
-                    placeholder="e.g. 42180"
+                    placeholder="Enter starting KM"
                     className="w-full px-3 py-2 min-h-[42px] text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
                   />
                 </div>
@@ -480,7 +617,9 @@ export function OverviewView({
                     className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
                   >
                     <Play className="w-3.5 h-3.5 shrink-0" />
-                    <span>{submittingShift ? 'Starting Shift...' : 'Start Day & Save Photo'}</span>
+                    <span>
+                      {submittingShift ? 'Starting Shift...' : 'Start Day & Save Photo'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -493,7 +632,163 @@ export function OverviewView({
         </div>
       </section>
 
-      {/* Visited Farmers Dashboard with Today / Month Toggle */}
+      {/* Admin-only: Separate list of Other Staff currently on shift (E1) */}
+      {isAdmin && (
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 flex items-center gap-2">
+            <Users className="w-4 h-4 text-emerald-800 shrink-0" />
+            <h2 className="text-sm font-semibold text-slate-900">
+              Other Staff On Shift ({otherActiveShifts.length})
+            </h2>
+          </div>
+          {otherActiveShifts.length === 0 ? (
+            <div className="px-5 py-4 text-xs text-slate-500">
+              No other staff members are currently on an active shift.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {otherActiveShifts.map((s) => (
+                <div
+                  key={s.id}
+                  className="px-5 py-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <div>
+                    <span className="font-semibold text-slate-900">
+                      {s.officerName}
+                    </span>
+                    <span className="text-slate-500 ml-2 font-mono">
+                      Started {formatIstDateTime(s.startTime)}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span className="font-mono text-slate-700">
+                      Start: {s.startKm.toLocaleString('en-IN')} km
+                    </span>
+                    {onAdjustOdometer && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const full = shifts.find((x) => x.id === s.id);
+                          if (!full) return;
+                          setEditingShift(full);
+                          setEditStartKm(String(full.startKm));
+                          setEditEndKm(full.endKm != null ? String(full.endKm) : '');
+                          setEditReason('');
+                          setEditError(null);
+                        }}
+                        className="inline-flex items-center gap-1 text-emerald-800 hover:underline font-medium cursor-pointer"
+                      >
+                        <Edit3 className="w-3 h-3" />
+                        <span>Correct KM</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Admin-only: Recent Shifts / Check Reading & Audit Log (E2) */}
+      {isAdmin && shifts.length > 0 && (
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Gauge className="w-4 h-4 text-slate-700 shrink-0" />
+              <h2 className="text-sm font-semibold text-slate-900">
+                Team Odometer Shifts
+                {flaggedShifts.length > 0
+                  ? ` · ${flaggedShifts.length} flagged / adjusted`
+                  : ''}
+              </h2>
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-100 bg-slate-50/60 text-[11px] font-semibold text-slate-500">
+                  <th className="py-2.5 px-5">Date</th>
+                  <th className="py-2.5 px-3">Officer</th>
+                  <th className="py-2.5 px-3 text-right">Start KM</th>
+                  <th className="py-2.5 px-3 text-right">End KM</th>
+                  <th className="py-2.5 px-3 text-right">Distance</th>
+                  <th className="py-2.5 px-3">Status / Review</th>
+                  <th className="py-2.5 px-5 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {shifts.slice(0, 12).map((s) => (
+                  <tr key={s.id} className="hover:bg-slate-50/60">
+                    <td className="py-2.5 px-5 font-mono text-slate-700 whitespace-nowrap">
+                      {s.date}
+                    </td>
+                    <td className="py-2.5 px-3 font-medium text-slate-900">
+                      {s.officerName || '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono">
+                      {s.startKm.toLocaleString('en-IN')}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono">
+                      {s.endKm != null ? s.endKm.toLocaleString('en-IN') : '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold">
+                      {s.distanceKm != null ? `${s.distanceKm} km` : '—'}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={
+                            s.status === 'Active'
+                              ? 'text-emerald-700 font-semibold'
+                              : 'text-slate-600'
+                          }
+                        >
+                          {s.status}
+                        </span>
+                        {s.needsReadingCheck && (
+                          <span className="text-amber-800 font-semibold">
+                            · Check reading
+                          </span>
+                        )}
+                      </div>
+                      {s.adjustments && s.adjustments.length > 0 && (
+                        <div className="text-[11px] text-slate-500 mt-0.5">
+                          Last edit by {s.adjustments[s.adjustments.length - 1].editedByName}{' '}
+                          ({s.adjustments[s.adjustments.length - 1].oldStartKm}→
+                          {s.adjustments[s.adjustments.length - 1].newStartKm},{' '}
+                          {s.adjustments[s.adjustments.length - 1].oldEndKm ?? '—'}→
+                          {s.adjustments[s.adjustments.length - 1].newEndKm ?? '—'})
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-5 text-right whitespace-nowrap">
+                      {onAdjustOdometer && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingShift(s);
+                            setEditStartKm(String(s.startKm));
+                            setEditEndKm(s.endKm != null ? String(s.endKm) : '');
+                            setEditReason('');
+                            setEditError(null);
+                          }}
+                          className="inline-flex items-center gap-1 text-emerald-800 hover:underline font-medium cursor-pointer"
+                        >
+                          <Edit3 className="w-3 h-3" />
+                          <span>Edit</span>
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* Visited Farmers Dashboard with Today / Month Toggle (IST) */}
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -502,8 +797,8 @@ export function OverviewView({
             </h2>
             <p className="text-xs text-slate-500">
               {visitPeriod === 'today'
-                ? `Today (${referenceDateStr})`
-                : `This Month (${referenceMonthPrefix})`}
+                ? `Today (${referenceDateStr} IST)`
+                : `This Month (${referenceMonthPrefix} IST)`}
             </p>
           </div>
 
@@ -571,19 +866,27 @@ export function OverviewView({
                     <th className="py-2.5 px-5">Farmer &amp; Village</th>
                     <th className="py-2.5 px-3">Visit Focus</th>
                     <th className="py-2.5 px-3">Plots Audited</th>
-                    <th className="py-2.5 px-3">Punch In / Out</th>
+                    <th className="py-2.5 px-3">Punch In / Out (IST)</th>
                     <th className="py-2.5 px-5 text-right">Status / Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-xs">
                   {periodVisits.map((v) => {
                     const isOpen = v.status === 'In Progress' || !v.checkOutTime;
-                    const duration = formatVisitDuration(v.checkInTime, v.checkOutTime);
+                    const duration = formatVisitDuration(
+                      v.checkInTime,
+                      v.checkOutTime
+                    );
                     return (
                       <tr key={v.id} className="hover:bg-slate-50/60">
                         <td className="py-3 px-5">
-                          <div className="font-medium text-slate-900">{v.farmerName}</div>
-                          <div className="text-[11px] text-slate-500">{v.village}</div>
+                          <div className="font-medium text-slate-900">
+                            {v.farmerName}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {v.village}
+                            {isAdmin && v.officerName ? ` · ${v.officerName}` : ''}
+                          </div>
                         </td>
                         <td className="py-3 px-3 font-medium text-emerald-800">
                           {v.visitType}
@@ -592,19 +895,12 @@ export function OverviewView({
                           {v.plotsInspected.map((p) => p.plotCode).join(', ')}
                         </td>
                         <td className="py-3 px-3 font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                          <div>
-                            In:{' '}
-                            {new Date(v.checkInTime).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
-                          </div>
+                          <div>In: {formatIstTime(v.checkInTime)}</div>
                           <div className="text-[11px] text-slate-500">
                             {v.checkOutTime
-                              ? `Out: ${new Date(v.checkOutTime).toLocaleTimeString([], {
-                                  hour: '2-digit',
-                                  minute: '2-digit',
-                                })}${duration ? ` · ${duration}` : ''}`
+                              ? `Out: ${formatIstTime(v.checkOutTime)}${
+                                  duration ? ` · ${duration}` : ''
+                                }`
                               : 'Waiting for Punch Out'}
                           </div>
                         </td>
@@ -613,7 +909,7 @@ export function OverviewView({
                             <button
                               type="button"
                               disabled={punchingOutVisitId === v.id}
-                              onClick={() => handlePunchOut(v.id)}
+                              onClick={() => void handlePunchOut(v.id)}
                               className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
                             >
                               <LogOut className="w-3.5 h-3.5" />
@@ -639,7 +935,104 @@ export function OverviewView({
         </section>
       </div>
 
-      {/* Subtle Gear Setup Modal for "Grape Monitoring" Google Sheet Auto-Sync & Map Script (Admin only) */}
+      {/* Admin Odometer Correction Modal (keeps old value audit trail) */}
+      {editingShift && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setEditingShift(null)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-2xl w-full max-w-md overflow-hidden shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Correct Odometer Reading · {editingShift.officerName}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingShift(null)}
+                className="text-xs text-slate-500 hover:text-slate-900 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+            <form onSubmit={handleSaveAdjustment} className="p-5 space-y-4">
+              <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-3">
+                Current recorded values: Start{' '}
+                <strong className="font-mono">{editingShift.startKm} km</strong> ·
+                End{' '}
+                <strong className="font-mono">
+                  {editingShift.endKm != null ? `${editingShift.endKm} km` : '—'}
+                </strong>
+                . The previous values will be preserved in the audit log.
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    New Start KM
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    required
+                    value={editStartKm}
+                    onChange={(e) => setEditStartKm(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    New End KM
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editEndKm}
+                    placeholder="Blank if active"
+                    onChange={(e) => setEditEndKm(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Reason for Correction (required)
+                </label>
+                <textarea
+                  rows={2}
+                  required
+                  value={editReason}
+                  onChange={(e) => setEditReason(e.target.value)}
+                  placeholder="e.g. Photo shows 42150 instead of 42510"
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                />
+              </div>
+              {editError && (
+                <p className="text-xs text-rose-700 font-medium">{editError}</p>
+              )}
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setEditingShift(null)}
+                  className="px-4 py-2 text-xs font-medium text-slate-600 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEdit}
+                  className="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {savingEdit ? 'Saving...' : 'Save Correction'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Admin-only Google Sheet Settings Modal */}
       {isAdmin && (
         <SheetSetupModal
           open={sheetSetupOpen}

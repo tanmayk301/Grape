@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Signed Android APK
 
 on:
   push:
@@ -24,11 +24,36 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Verify pre-installed Android SDK
+        run: |
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -z "$SDK_DIR" ] || [ ! -d "$SDK_DIR" ]; then
+            echo "ERROR: Pre-installed Android SDK not found on runner."
+            exit 1
+          fi
+          echo "Using runner Android SDK at: $SDK_DIR"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Check capacitor.config.json app URL
+        run: |
+          if grep -q "REPLACE_WITH_PUBLISHED_URL" capacitor.config.json; then
+            echo "::warning::capacitor.config.json still contains REPLACE_WITH_PUBLISHED_URL. Replace it with your published Cloud Run URL before distributing the APK."
+          fi
+
+      - name: Verify Android signing secrets
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASS" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASS" ]; then
+            echo "ERROR: Missing Android signing secrets. Add ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD in GitHub Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
 
       - name: Install web dependencies
-        run: npm install --legacy-peer-deps
+        run: npm install
 
       - name: Build web app
         run: npm run build
@@ -43,22 +68,90 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Add Camera, GPS, and Network permissions to AndroidManifest.xml
+      - name: Add Camera, Photo, GPS, and Network permissions to AndroidManifest.xml
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
-            sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n\n    <application|' "$MANIFEST"
+            python3 - "$MANIFEST" <<'PY'
+          import sys
+          path = sys.argv[1]
+          with open(path, 'r', encoding='utf-8') as f:
+              content = f.read()
+          perms = '''    <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+
+              <application'''
+          content = content.replace('<application', perms, 1)
+          with open(path, 'w', encoding='utf-8') as f:
+              f.write(content)
+          PY
           fi
 
-      - name: Build Debug APK
+      - name: Decode signing keystore & increment versionCode
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > android/app/release-keystore.jks
+          python3 - "$RUN_NUMBER" <<'PY'
+          import re, sys
+          run_num = sys.argv[1]
+          gradle_path = 'android/app/build.gradle'
+          with open(gradle_path, 'r', encoding='utf-8') as f:
+              text = f.read()
+
+          text = re.sub(r'versionCode\s+\d+', f'versionCode {run_num}', text, count=1)
+          text = re.sub(r'versionName\s+"[^"]+"', f'versionName "1.0.{run_num}"', text, count=1)
+
+          signing_block = '''
+              signingConfigs {
+                  release {
+                      storeFile file('release-keystore.jks')
+                      storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                      keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                      keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+                  }
+              }
+              buildTypes {'''
+          if 'signingConfigs {' not in text:
+              text = text.replace('buildTypes {', signing_block, 1)
+          text = re.sub(
+              r'(release\s*\{)',
+              r'\1\n            signingConfig signingConfigs.release',
+              text,
+              count=1,
+          )
+          with open(gradle_path, 'w', encoding='utf-8') as f:
+              f.write(text)
+          PY
+
+      - name: Build Signed Release APK
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleRelease
 
-      - name: Upload VitiForce APK Artifact
+      - name: Remove decoded keystore from runner
+        if: always()
+        run: rm -f android/app/release-keystore.jks
+
+      - name: Upload Signed VitiForce APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VitiForce-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: VitiForce-release-apk-v${{ github.run_number }}
+          path: android/app/build/outputs/apk/release/app-release.apk
           retention-days: 30

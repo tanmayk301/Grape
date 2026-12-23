@@ -1,31 +1,31 @@
 import type {
   ExpenseCategory,
+  LatLng,
   PlotVisitSnapshot,
   SoilType,
+  UserAccount,
   UserFieldWorkspace,
   VineyardPlot,
   VisitType,
 } from '../types/fieldForce';
+
+const DB_NAME = 'vitiforce_db_v1';
+const DB_VERSION = 1;
+const STORE_SESSION = 'session';
+const STORE_WORKSPACE = 'workspace';
+const STORE_QUEUE = 'queue';
+const STORE_NEEDS_ATTENTION = 'needsAttention';
+const ACTIVE_SESSION_KEY = 'active_session';
 
 const LEGACY_CACHE_KEYS = [
   'vitiforce_workspace_cache_v2',
   'vitiforce_offline_queue_v2',
 ];
 
-function workspaceCacheKey(userId: string): string {
-  return `vitiforce_workspace_cache_v3_${userId}`;
-}
-
-function offlineQueueKey(userId: string): string {
-  return `vitiforce_offline_queue_v3_${userId}`;
-}
-
-export function clearLegacyDemoCache(): void {
-  try {
-    LEGACY_CACHE_KEYS.forEach((k) => localStorage.removeItem(k));
-  } catch {
-    // Ignore storage errors
-  }
+export interface PersistedSession {
+  token: string;
+  user: UserAccount;
+  savedAt: string;
 }
 
 export type OfflineAction =
@@ -35,9 +35,11 @@ export type OfflineAction =
       type: 'START_DAY';
       label: string;
       payload: {
+        id: string;
         startKm: number;
+        startTime: string;
         startPhotoDataUrl?: string;
-        gpsLocation?: {lat: number; lng: number};
+        gpsLocation?: LatLng | null;
       };
     }
   | {
@@ -46,9 +48,12 @@ export type OfflineAction =
       type: 'END_DAY';
       label: string;
       payload: {
+        shiftId?: string;
         endKm: number;
+        endTime: string;
         endPhotoDataUrl?: string;
-        gpsLocation?: {lat: number; lng: number};
+        gpsLocation?: LatLng | null;
+        confirmedHighDistance?: boolean;
       };
     }
   | {
@@ -57,15 +62,16 @@ export type OfflineAction =
       type: 'CREATE_FARMER';
       label: string;
       payload: {
-        id?: string;
+        id: string;
         farmerName: string;
         mobile: string;
         village: string;
         taluka: string;
         district: string;
         soilType: SoilType;
-        gpsLocation: {lat: number; lng: number};
-        plots: (Omit<VineyardPlot, 'id'> & {id?: string})[];
+        gpsLocation: LatLng | null;
+        createdAt: string;
+        plots: (Omit<VineyardPlot, 'id'> & {id: string})[];
       };
     }
   | {
@@ -77,7 +83,7 @@ export type OfflineAction =
         farmerId: string;
         body: {
           soilType?: SoilType;
-          addPlot?: Omit<VineyardPlot, 'id'>;
+          addPlot?: Omit<VineyardPlot, 'id'> & {id?: string};
           updatePlot?: VineyardPlot;
         };
       };
@@ -88,13 +94,13 @@ export type OfflineAction =
       type: 'LOG_VISIT';
       label: string;
       payload: {
-        id?: string;
+        id: string;
         farmerId: string;
         visitType: VisitType;
-        checkInTime?: string;
+        checkInTime: string;
         checkOutTime?: string | null;
         status?: 'In Progress' | 'Completed';
-        gpsLocation: {lat: number; lng: number};
+        gpsLocation: LatLng | null;
         plotsInspected: PlotVisitSnapshot[];
         notes: string;
         photoDataUrl?: string;
@@ -108,8 +114,8 @@ export type OfflineAction =
       label: string;
       payload: {
         visitId: string;
-        checkOutTime?: string;
-        gpsLocation?: {lat: number; lng: number};
+        checkOutTime: string;
+        gpsLocation?: LatLng | null;
         notes?: string;
         photoDataUrl?: string;
         photoFileName?: string;
@@ -122,130 +128,369 @@ export type OfflineAction =
       type: 'CREATE_EXPENSE';
       label: string;
       payload: {
+        id: string;
         date: string;
         category: ExpenseCategory;
         amountInr: number;
         distanceKm?: number;
-        ratePerKm?: number;
         billPhotoDataUrl?: string;
         billFileName?: string;
         notes: string;
+        createdAt: string;
+      };
+    }
+  | {
+      id: string;
+      createdAt: string;
+      type: 'DELETE_EXPENSE';
+      label: string;
+      payload: {
+        expenseId: string;
       };
     };
 
-export function saveWorkspaceCache(
-  userId: string,
-  workspace: UserFieldWorkspace
-): void {
+export interface NeedsAttentionItem {
+  action: OfflineAction;
+  reason: string;
+  failedAt: string;
+  statusCode?: number;
+}
+
+export interface ReplayResult {
+  syncedCount: number;
+  remaining: OfflineAction[];
+  needsAttention: NeedsAttentionItem[];
+  sessionExpired: boolean;
+  skippedConcurrent: boolean;
+}
+
+const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+let dbPromise: Promise<IDBDatabase> | null = null;
+const activeSyncLocks = new Map<string, Promise<ReplayResult>>();
+
+function openDb(): Promise<IDBDatabase> {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('Offline storage (IndexedDB) is not available on this device.'));
+      return;
+    }
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_SESSION)) {
+        db.createObjectStore(STORE_SESSION);
+      }
+      if (!db.objectStoreNames.contains(STORE_WORKSPACE)) {
+        db.createObjectStore(STORE_WORKSPACE);
+      }
+      if (!db.objectStoreNames.contains(STORE_QUEUE)) {
+        db.createObjectStore(STORE_QUEUE);
+      }
+      if (!db.objectStoreNames.contains(STORE_NEEDS_ATTENTION)) {
+        db.createObjectStore(STORE_NEEDS_ATTENTION);
+      }
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error || new Error('Unable to open offline storage.'));
+    };
+  });
+  return dbPromise;
+}
+
+async function idbGet<T>(storeName: string, key: string): Promise<T | null> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const store = tx.objectStore(storeName);
+    const req = store.get(key);
+    req.onsuccess = () => resolve((req.result as T | undefined) ?? null);
+    req.onerror = () =>
+      reject(req.error || new Error(`Failed reading offline store "${storeName}".`));
+  });
+}
+
+async function idbPut<T>(storeName: string, key: string, value: T): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readwrite');
+    const store = tx.objectStore(storeName);
+    store.put(value, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () =>
+      reject(
+        tx.error ||
+          new Error(`Failed saving to offline storage (${storeName}). Storage may be full.`)
+      );
+    tx.onabort = () =>
+      reject(
+        tx.error ||
+          new Error(`Offline storage write was aborted (${storeName}). Storage may be full.`)
+      );
+  });
+}
+
+async function idbDelete(storeName: string, key: string): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readwrite');
+    const store = tx.objectStore(storeName);
+    store.delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () =>
+      reject(tx.error || new Error(`Failed clearing offline store "${storeName}".`));
+  });
+}
+
+export function clearLegacyDemoCache(): void {
   try {
-    localStorage.setItem(workspaceCacheKey(userId), JSON.stringify(workspace));
+    LEGACY_CACHE_KEYS.forEach((k) => localStorage.removeItem(k));
+    // Also remove legacy v3 localStorage workspace/queue keys so nothing sensitive sits there
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (
+        k &&
+        (k.startsWith('vitiforce_workspace_cache_v3_') ||
+          k.startsWith('vitiforce_offline_queue_v3_'))
+      ) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => localStorage.removeItem(k));
   } catch {
-    // Ignore storage quota errors
+    // Ignore restricted localStorage environments
   }
 }
 
-export function loadWorkspaceCache(userId: string): UserFieldWorkspace | null {
+export async function savePersistedSession(session: PersistedSession): Promise<void> {
+  await idbPut(STORE_SESSION, ACTIVE_SESSION_KEY, session);
+}
+
+export async function loadPersistedSession(): Promise<PersistedSession | null> {
   try {
-    const raw = localStorage.getItem(workspaceCacheKey(userId));
-    if (!raw) return null;
-    return JSON.parse(raw) as UserFieldWorkspace;
+    const session = await idbGet<PersistedSession>(STORE_SESSION, ACTIVE_SESSION_KEY);
+    if (!session || !session.token || !session.user?.id) return null;
+    const savedMs = new Date(session.savedAt).getTime();
+    if (Number.isNaN(savedMs) || Date.now() - savedMs > SESSION_MAX_AGE_MS) {
+      await idbDelete(STORE_SESSION, ACTIVE_SESSION_KEY);
+      return null;
+    }
+    return session;
   } catch {
     return null;
   }
 }
 
-export function clearWorkspaceCache(userId?: string): void {
+export async function clearPersistedSession(): Promise<void> {
+  await idbDelete(STORE_SESSION, ACTIVE_SESSION_KEY);
+}
+
+export async function saveWorkspaceCache(
+  userId: string,
+  workspace: UserFieldWorkspace
+): Promise<void> {
+  await idbPut(STORE_WORKSPACE, userId, workspace);
+}
+
+export async function loadWorkspaceCache(
+  userId: string
+): Promise<UserFieldWorkspace | null> {
   try {
-    clearLegacyDemoCache();
-    if (userId) {
-      localStorage.removeItem(workspaceCacheKey(userId));
-    }
+    return await idbGet<UserFieldWorkspace>(STORE_WORKSPACE, userId);
   } catch {
-    // Ignore storage errors
+    return null;
   }
 }
 
-export function loadOfflineQueue(userId: string): OfflineAction[] {
+export async function loadOfflineQueue(userId: string): Promise<OfflineAction[]> {
   try {
-    const raw = localStorage.getItem(offlineQueueKey(userId));
-    if (!raw) return [];
-    return JSON.parse(raw) as OfflineAction[];
+    const list = await idbGet<OfflineAction[]>(STORE_QUEUE, userId);
+    return Array.isArray(list) ? list : [];
   } catch {
     return [];
   }
 }
 
-export function saveOfflineQueue(userId: string, queue: OfflineAction[]): void {
+export async function saveOfflineQueue(
+  userId: string,
+  queue: OfflineAction[]
+): Promise<void> {
+  await idbPut(STORE_QUEUE, userId, queue);
+}
+
+export async function loadNeedsAttention(
+  userId: string
+): Promise<NeedsAttentionItem[]> {
   try {
-    localStorage.setItem(offlineQueueKey(userId), JSON.stringify(queue));
+    const list = await idbGet<NeedsAttentionItem[]>(STORE_NEEDS_ATTENTION, userId);
+    return Array.isArray(list) ? list : [];
   } catch {
-    // Ignore storage quota errors
+    return [];
   }
 }
 
-export function enqueueOfflineAction(
+export async function saveNeedsAttention(
+  userId: string,
+  items: NeedsAttentionItem[]
+): Promise<void> {
+  await idbPut(STORE_NEEDS_ATTENTION, userId, items);
+}
+
+export async function enqueueOfflineAction(
   userId: string,
   action: OfflineAction
-): OfflineAction[] {
-  const current = loadOfflineQueue(userId);
+): Promise<OfflineAction[]> {
+  const current = await loadOfflineQueue(userId);
+  // Deduplicate by exact action ID or exact record ID for creation actions
+  if (current.some((item) => item.id === action.id)) {
+    return current;
+  }
   const next = [...current, action];
-  saveOfflineQueue(userId, next);
+  await saveOfflineQueue(userId, next);
   return next;
 }
 
-export function getOfflineQueueCount(userId: string): number {
-  return loadOfflineQueue(userId).length;
+export async function queueOfflineExpenseDeletion(
+  userId: string,
+  expenseId: string,
+  actionId: string,
+  createdAt: string
+): Promise<OfflineAction[]> {
+  const current = await loadOfflineQueue(userId);
+  const unsyncedCreateIdx = current.findIndex(
+    (item) => item.type === 'CREATE_EXPENSE' && item.payload.id === expenseId
+  );
+  if (unsyncedCreateIdx !== -1) {
+    const next = current.filter((_, idx) => idx !== unsyncedCreateIdx);
+    await saveOfflineQueue(userId, next);
+    return next;
+  }
+  const alreadyQueuedDelete = current.some(
+    (item) => item.type === 'DELETE_EXPENSE' && item.payload.expenseId === expenseId
+  );
+  if (alreadyQueuedDelete) {
+    return current;
+  }
+  const next: OfflineAction[] = [
+    ...current,
+    {
+      id: actionId,
+      createdAt,
+      type: 'DELETE_EXPENSE',
+      label: `Delete Expense (${expenseId})`,
+      payload: {expenseId},
+    },
+  ];
+  await saveOfflineQueue(userId, next);
+  return next;
 }
 
-export function mergePunchOutIntoQueue(
+export async function updateActiveVisitInQueue(
   userId: string,
+  visitId: string,
+  updates: {
+    notes?: string;
+    photoDataUrl?: string;
+    photoFileName?: string;
+    plotsInspected?: PlotVisitSnapshot[];
+    gpsLocation?: LatLng | null;
+  }
+): Promise<void> {
+  const q = await loadOfflineQueue(userId);
+  const idx = q.findIndex(
+    (item) => item.type === 'LOG_VISIT' && item.payload.id === visitId
+  );
+  if (idx !== -1 && q[idx].type === 'LOG_VISIT') {
+    const updatedQ = [...q];
+    updatedQ[idx] = {
+      ...q[idx],
+      payload: {
+        ...q[idx].payload,
+        notes: updates.notes !== undefined ? updates.notes : q[idx].payload.notes,
+        photoDataUrl:
+          'photoDataUrl' in updates
+            ? updates.photoDataUrl
+            : q[idx].payload.photoDataUrl,
+        photoFileName:
+          'photoFileName' in updates
+            ? updates.photoFileName
+            : q[idx].payload.photoFileName,
+        plotsInspected:
+          updates.plotsInspected !== undefined
+            ? updates.plotsInspected
+            : q[idx].payload.plotsInspected,
+        gpsLocation:
+          updates.gpsLocation !== undefined
+            ? updates.gpsLocation
+            : q[idx].payload.gpsLocation,
+      },
+    };
+    await saveOfflineQueue(userId, updatedQ);
+  }
+}
+
+export async function mergePunchOutIntoQueue(
+  userId: string,
+  actionId: string,
   payload: {
     visitId: string;
     checkOutTime: string;
-    gpsLocation?: {lat: number; lng: number};
+    gpsLocation?: LatLng | null;
     notes?: string;
     photoDataUrl?: string;
     photoFileName?: string;
     plotsInspected?: PlotVisitSnapshot[];
   }
-): OfflineAction[] {
-  const current = loadOfflineQueue(userId);
+): Promise<OfflineAction[]> {
+  const current = await loadOfflineQueue(userId);
   const existingIdx = current.findIndex(
     (item) => item.type === 'LOG_VISIT' && item.payload.id === payload.visitId
   );
-  if (existingIdx !== -1) {
+  if (existingIdx !== -1 && current[existingIdx].type === 'LOG_VISIT') {
     const existing = current[existingIdx];
-    if (existing.type === 'LOG_VISIT') {
-      const updated = [...current];
-      updated[existingIdx] = {
-        ...existing,
-        payload: {
-          ...existing.payload,
-          checkOutTime: payload.checkOutTime,
-          status: 'Completed',
-          gpsLocation: payload.gpsLocation || existing.payload.gpsLocation,
-          notes:
-            payload.notes !== undefined ? payload.notes : existing.payload.notes,
-          photoDataUrl:
-            payload.photoDataUrl !== undefined
-              ? payload.photoDataUrl
-              : existing.payload.photoDataUrl,
-          photoFileName:
-            payload.photoFileName !== undefined
-              ? payload.photoFileName
-              : existing.payload.photoFileName,
-          plotsInspected:
-            payload.plotsInspected && payload.plotsInspected.length > 0
-              ? payload.plotsInspected
-              : existing.payload.plotsInspected,
-        },
-      };
-      saveOfflineQueue(userId, updated);
-      return updated;
-    }
+    const updated = [...current];
+    updated[existingIdx] = {
+      ...existing,
+      payload: {
+        ...existing.payload,
+        checkOutTime: payload.checkOutTime,
+        status: 'Completed',
+        gpsLocation:
+          payload.gpsLocation !== undefined
+            ? payload.gpsLocation
+            : existing.payload.gpsLocation,
+        notes:
+          payload.notes !== undefined ? payload.notes : existing.payload.notes,
+        photoDataUrl:
+          payload.photoDataUrl !== undefined
+            ? payload.photoDataUrl
+            : existing.payload.photoDataUrl,
+        photoFileName:
+          payload.photoFileName !== undefined
+            ? payload.photoFileName
+            : existing.payload.photoFileName,
+        plotsInspected:
+          payload.plotsInspected && payload.plotsInspected.length > 0
+            ? payload.plotsInspected
+            : existing.payload.plotsInspected,
+      },
+    };
+    await saveOfflineQueue(userId, updated);
+    return updated;
   }
   return enqueueOfflineAction(userId, {
-    id: `act-${Date.now()}`,
+    id: actionId,
     createdAt: payload.checkOutTime,
     type: 'PUNCH_OUT_VISIT',
     label: 'Punch Out Visit',
@@ -253,97 +498,212 @@ export function mergePunchOutIntoQueue(
   });
 }
 
-export async function replayOfflineQueue(
-  userId: string,
-  queue: OfflineAction[],
-  authToken: string
-): Promise<{syncedCount: number; remaining: OfflineAction[]}> {
-  const remaining: OfflineAction[] = [];
-  let syncedCount = 0;
-
-  const headers = {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${authToken}`,
-  };
-
-  for (let i = 0; i < queue.length; i++) {
-    const item = queue[i];
-    try {
-      let res: Response;
-      switch (item.type) {
-        case 'START_DAY':
-          res = await fetch('/api/me/shift/start', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(item.payload),
-          });
-          break;
-        case 'END_DAY':
-          res = await fetch('/api/me/shift/end', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(item.payload),
-          });
-          break;
-        case 'CREATE_FARMER':
-          res = await fetch('/api/me/farmers', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(item.payload),
-          });
-          break;
-        case 'UPDATE_FARMER':
-          res = await fetch(`/api/me/farmers/${item.payload.farmerId}`, {
-            method: 'PATCH',
-            headers,
-            body: JSON.stringify(item.payload.body),
-          });
-          break;
-        case 'LOG_VISIT':
-          res = await fetch('/api/me/visits', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(item.payload),
-          });
-          break;
-        case 'PUNCH_OUT_VISIT':
-          res = await fetch(`/api/me/visits/${item.payload.visitId}/punch-out`, {
-            method: 'PATCH',
-            headers,
-            body: JSON.stringify({
-              checkOutTime: item.payload.checkOutTime,
-              gpsLocation: item.payload.gpsLocation,
-              notes: item.payload.notes,
-              photoDataUrl: item.payload.photoDataUrl,
-              photoFileName: item.payload.photoFileName,
-              plotsInspected: item.payload.plotsInspected,
-            }),
-          });
-          break;
-        case 'CREATE_EXPENSE':
-          res = await fetch('/api/me/expenses', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(item.payload),
-          });
-          break;
-      }
-      if (res.status === 401 || res.status === 403) {
-        remaining.push(...queue.slice(i));
-        break;
-      }
-      if (res.ok || res.status === 400) {
-        syncedCount += 1;
-      } else {
-        remaining.push(...queue.slice(i));
-        break;
-      }
-    } catch {
-      remaining.push(...queue.slice(i));
-      break;
+async function parseErrorMessage(res: Response): Promise<string> {
+  try {
+    const text = await res.text();
+    if (!text || text.trim().startsWith('<')) {
+      return `Server rejected request (${res.status}).`;
     }
+    const parsed = JSON.parse(text) as {error?: string};
+    return parsed.error || `Server rejected request (${res.status}).`;
+  } catch {
+    return `Server rejected request (${res.status}).`;
+  }
+}
+
+/**
+ * Replays queued offline actions one at a time under a single-run per-user mutex lock.
+ * Prevents duplicate syncs when login/online/interval triggers fire close together.
+ */
+export function replayOfflineQueue(
+  userId: string,
+  authToken: string
+): Promise<ReplayResult> {
+  const existingLock = activeSyncLocks.get(userId);
+  if (existingLock) {
+    return existingLock;
   }
 
-  saveOfflineQueue(userId, remaining);
-  return {syncedCount, remaining};
+  const runPromise = (async (): Promise<ReplayResult> => {
+    const queue = await loadOfflineQueue(userId);
+    const currentAttention = await loadNeedsAttention(userId);
+    if (queue.length === 0) {
+      return {
+        syncedCount: 0,
+        remaining: [],
+        needsAttention: currentAttention,
+        sessionExpired: false,
+        skippedConcurrent: false,
+      };
+    }
+
+    const remaining: OfflineAction[] = [];
+    const nextAttention: NeedsAttentionItem[] = [...currentAttention];
+    let syncedCount = 0;
+    let sessionExpired = false;
+
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${authToken}`,
+    };
+
+    for (let i = 0; i < queue.length; i++) {
+      const item = queue[i];
+      try {
+        let res: Response;
+        switch (item.type) {
+          case 'START_DAY':
+            res = await fetch('/api/me/shift/start', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(item.payload),
+            });
+            break;
+          case 'END_DAY':
+            res = await fetch('/api/me/shift/end', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(item.payload),
+            });
+            break;
+          case 'CREATE_FARMER':
+            res = await fetch('/api/me/farmers', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(item.payload),
+            });
+            break;
+          case 'UPDATE_FARMER':
+            res = await fetch(`/api/me/farmers/${item.payload.farmerId}`, {
+              method: 'PATCH',
+              headers,
+              body: JSON.stringify(item.payload.body),
+            });
+            break;
+          case 'LOG_VISIT':
+            res = await fetch('/api/me/visits', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(item.payload),
+            });
+            break;
+          case 'PUNCH_OUT_VISIT':
+            res = await fetch(
+              `/api/me/visits/${item.payload.visitId}/punch-out`,
+              {
+                method: 'PATCH',
+                headers,
+                body: JSON.stringify({
+                  checkOutTime: item.payload.checkOutTime,
+                  gpsLocation: item.payload.gpsLocation,
+                  notes: item.payload.notes,
+                  photoDataUrl: item.payload.photoDataUrl,
+                  photoFileName: item.payload.photoFileName,
+                  plotsInspected: item.payload.plotsInspected,
+                }),
+              }
+            );
+            break;
+          case 'CREATE_EXPENSE':
+            res = await fetch('/api/me/expenses', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(item.payload),
+            });
+            break;
+          case 'DELETE_EXPENSE':
+            res = await fetch(`/api/me/expenses/${item.payload.expenseId}`, {
+              method: 'DELETE',
+              headers: {Authorization: `Bearer ${authToken}`},
+            });
+            break;
+        }
+
+        if (res.status === 401) {
+          sessionExpired = true;
+          remaining.push(...queue.slice(i));
+          break;
+        }
+
+        if (res.ok) {
+          syncedCount += 1;
+          continue;
+        }
+
+        // Permanent validation / permission rejection — NEVER delete silently!
+        if (
+          res.status === 400 ||
+          res.status === 403 ||
+          res.status === 404 ||
+          res.status === 422
+        ) {
+          const reason = await parseErrorMessage(res);
+          const alreadyFlagged = nextAttention.some(
+            (n) => n.action.id === item.id
+          );
+          if (!alreadyFlagged) {
+            nextAttention.unshift({
+              action: item,
+              reason,
+              failedAt: new Date().toISOString(),
+              statusCode: res.status,
+            });
+          }
+          continue;
+        }
+
+        // Transient server error (5xx / 503 Firestore unreachable) — stop & keep in queue
+        remaining.push(...queue.slice(i));
+        break;
+      } catch {
+        // Network lost — keep remaining items safely in IndexedDB
+        remaining.push(...queue.slice(i));
+        break;
+      }
+    }
+
+    await saveOfflineQueue(userId, remaining);
+    await saveNeedsAttention(userId, nextAttention);
+
+    return {
+      syncedCount,
+      remaining,
+      needsAttention: nextAttention,
+      sessionExpired,
+      skippedConcurrent: false,
+    };
+  })().finally(() => {
+    activeSyncLocks.delete(userId);
+  });
+
+  activeSyncLocks.set(userId, runPromise);
+  return runPromise;
+}
+
+export async function retryNeedsAttentionItem(
+  userId: string,
+  actionId: string,
+  updatedAction?: OfflineAction
+): Promise<{queue: OfflineAction[]; needsAttention: NeedsAttentionItem[]}> {
+  const attention = await loadNeedsAttention(userId);
+  const target = attention.find((n) => n.action.id === actionId);
+  if (!target) {
+    return {queue: await loadOfflineQueue(userId), needsAttention: attention};
+  }
+  const nextAttention = attention.filter((n) => n.action.id !== actionId);
+  const queue = await loadOfflineQueue(userId);
+  const nextQueue = [...queue, updatedAction || target.action];
+  await saveNeedsAttention(userId, nextAttention);
+  await saveOfflineQueue(userId, nextQueue);
+  return {queue: nextQueue, needsAttention: nextAttention};
+}
+
+export async function dismissNeedsAttentionItem(
+  userId: string,
+  actionId: string
+): Promise<NeedsAttentionItem[]> {
+  const attention = await loadNeedsAttention(userId);
+  const nextAttention = attention.filter((n) => n.action.id !== actionId);
+  await saveNeedsAttention(userId, nextAttention);
+  return nextAttention;
 }

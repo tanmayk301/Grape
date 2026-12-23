@@ -1,56 +1,71 @@
-# Build VitiForce Android APK
+# Build VitiForce Signed Android APK
 
-This project includes `capacitor.config.json` and a GitHub Actions workflow (`.github/workflows/build-apk.yml`) so you can build an installable **VitiForce `.apk`** either on your own computer or automatically on GitHub.
+VitiForce uses `capacitor.config.json` and `.github/workflows/build-apk.yml` to build a properly signed, upgradable **Android `.apk`** in GitHub Actions.
 
-> **Important:** Because VitiForce has a backend server (for login, database storage, and Google Sheets sync), `capacitor.config.json` points `server.url` to your live hosted HTTPS app URL (`https://ais-pre-bwm36oppn3337je5arbyqa-946307422944.asia-southeast1.run.app`). If you later deploy your app to another URL, update `server.url` in `capacitor.config.json` before building the APK.
+## 1. Set your published app URL (single setting)
 
-## Option 1: Compile on your computer (Android Studio)
+Because the app is not published yet, `capacitor.config.json` has one placeholder setting:
 
-Prerequisites: **Node.js 20+**, **Java 17/21**, and **Android Studio**.
+```json
+"server": {
+  "url": "https://REPLACE_WITH_PUBLISHED_URL",
+  ...
+}
+```
 
-1. Unzip the downloaded project folder and open a terminal inside it.
-2. Install web packages and build the app:
-   ```bash
-   npm install --legacy-peer-deps
-   npm run build
-   ```
-3. Install Capacitor and generate the Android project:
-   ```bash
-   npm install --no-save @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
-   npx cap add android
-   npx cap sync android
-   ```
-4. Add permissions inside `android/app/src/main/AndroidManifest.xml` (right above `<application`):
-   ```xml
-   <uses-permission android:name="android.permission.INTERNET" />
-   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-   <uses-permission android:name="android.permission.CAMERA" />
-   <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-   <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-   <uses-feature android:name="android.hardware.camera" android:required="false" />
-   ```
-5. Build the APK:
-   - **With Android Studio:** Run `npx cap open android`, wait for Gradle sync to finish, then click **Build → Build Bundle(s) / APK(s) → Build APK(s)**.
-   - **With Command Line:** Run:
-     ```bash
-     cd android
-     ./gradlew assembleDebug
-     ```
-     (On Windows use `gradlew.bat assembleDebug`.)
-6. Find your installable APK at:
-   ```
-   android/app/build/outputs/apk/debug/app-debug.apk
-   ```
+Once you publish VitiForce in AI Studio / Cloud Run, copy your live `https://...` URL and paste it over `https://REPLACE_WITH_PUBLISHED_URL` inside **`capacitor.config.json`**. Commit that change before installing the APK on staff phones.
 
-## Option 2: Build automatically in GitHub (No Android Studio needed)
+## 2. Create an Android signing key (do this once — keep it safe!)
 
-1. Push this repository to GitHub (or use the **GitHub** button in AI Studio).
-2. Open your repo on **github.com → Actions** tab.
-3. Click the latest **Build Android APK** run (or click **Run workflow**).
-4. Under **Artifacts**, download **`VitiForce-debug-apk`** and unzip to get `app-debug.apk`.
+Signing every APK with the **same key** lets phones upgrade VitiForce without uninstalling or losing offline records. Never commit the `.jks` file to GitHub.
 
-## Installing on Android Phones
+Run this on your computer (requires Java JDK installed):
 
-1. Send `app-debug.apk` to the phone (WhatsApp, Google Drive, or USB).
-2. Tap the APK file and allow **"Install unknown apps"** when prompted.
-3. Tap **Install** and open **VitiForce**.
+```bash
+keytool -genkeypair -v \
+  -keystore vitiforce-release.jks \
+  -keyalg RSA \
+  -keysize 2048 \
+  -validity 10000 \
+  -alias vitiforce
+```
+
+Remember the **keystore password**, **alias** (`vitiforce`), and **key password**.
+
+Convert the `.jks` file to a single-line base64 string:
+
+- **macOS / Linux:**
+  ```bash
+  base64 -w 0 vitiforce-release.jks > vitiforce-keystore-b64.txt
+  ```
+  *(On macOS use `base64 -i vitiforce-release.jks | tr -d '\n' > vitiforce-keystore-b64.txt`.)*
+- **Windows (PowerShell):**
+  ```powershell
+  [Convert]::ToBase64String([IO.File]::ReadAllBytes("vitiforce-release.jks")) | Out-File -NoNewline vitiforce-keystore-b64.txt
+  ```
+
+Store `vitiforce-release.jks` and the passwords in a safe backup (outside GitHub). Delete `vitiforce-keystore-b64.txt` after copying it into GitHub Secrets.
+
+## 3. Add the 4 GitHub Secrets
+
+Open your GitHub repository → **Settings → Secrets and variables → Actions → New repository secret**, and add:
+
+| Secret Name | Value |
+|---|---|
+| `ANDROID_KEYSTORE_BASE64` | Full single-line text from `vitiforce-keystore-b64.txt` |
+| `ANDROID_KEYSTORE_PASSWORD` | Your keystore password |
+| `ANDROID_KEY_ALIAS` | `vitiforce` (or the alias you chose) |
+| `ANDROID_KEY_PASSWORD` | Your key password |
+
+## 4. Build and download the APK
+
+1. Push your code to GitHub (or run **Actions → Build Signed Android APK → Run workflow**).
+2. GitHub uses its pre-installed Android SDK (no `setup-android` download), runs `npm install` (no `--legacy-peer-deps`), increments `versionCode` automatically using the GitHub run number, injects Camera / Photos / GPS / Network permissions, and signs `app-release.apk` with your key.
+3. Under **Artifacts**, download **`VitiForce-release-apk-v<number>`** and unzip `app-release.apk`.
+
+## 5. Offline behavior & permissions
+
+- **Camera, photo upload, GPS, and network permissions** are added automatically to `AndroidManifest.xml`.
+- While online once, the PWA service worker caches the app shell so reopening offline works and keeps staff signed in for up to **7 days**.
+- Unsynced offline shifts, farmers, visits, expenses, and photos stay in **IndexedDB** on the phone and sync when network returns.
+- If the app is launched without network before its first online load, Capacitor displays the bundled `offline.html` fallback screen with a **Try Again** button.

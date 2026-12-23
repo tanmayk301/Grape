@@ -6,12 +6,16 @@ import {
   type Farmer,
   type FarmerVisit,
   type GrowthStage,
+  type LatLng,
   type PlotVisitSnapshot,
 } from '../types/fieldForce';
 import {
   addDaysToIsoDate,
+  captureDeviceGps,
   compressImageFileToDataUrl,
   daysBetween,
+  formatGpsText,
+  formatIstTime,
 } from '../utils/formatters';
 
 interface ActiveVisitScreenProps {
@@ -25,7 +29,7 @@ interface ActiveVisitScreenProps {
       photoDataUrl?: string;
       photoFileName?: string;
       plotsInspected?: PlotVisitSnapshot[];
-      gpsLocation?: {lat: number; lng: number};
+      gpsLocation?: LatLng | null;
     }
   ) => void;
   onPunchOut: (
@@ -35,7 +39,7 @@ interface ActiveVisitScreenProps {
       photoDataUrl?: string;
       photoFileName?: string;
       plotsInspected: PlotVisitSnapshot[];
-      gpsLocation?: {lat: number; lng: number};
+      gpsLocation?: LatLng | null;
     }
   ) => Promise<void>;
 }
@@ -171,27 +175,16 @@ export function ActiveVisitScreen({
     });
   };
 
-  const handleRefreshGps = () => {
-    if (!navigator.geolocation) {
-      setGpsNotice('GPS unavailable on this device; keeping saved coordinates.');
-      return;
-    }
+  const handleRefreshGps = async () => {
     setGpsNotice('Updating GPS...');
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const nextLoc = {
-          lat: Number(pos.coords.latitude.toFixed(5)),
-          lng: Number(pos.coords.longitude.toFixed(5)),
-        };
-        setGpsLocation(nextLoc);
-        onUpdateDraft(visit.id, {gpsLocation: nextLoc});
-        setGpsNotice(`GPS updated (${nextLoc.lat.toFixed(4)}, ${nextLoc.lng.toFixed(4)})`);
-      },
-      () => {
-        setGpsNotice('GPS access declined; keeping saved coordinates.');
-      },
-      {enableHighAccuracy: true, timeout: 6000}
-    );
+    const res = await captureDeviceGps(10000);
+    if (res.location) {
+      setGpsLocation(res.location);
+      onUpdateDraft(visit.id, {gpsLocation: res.location});
+      setGpsNotice(`GPS updated (${formatGpsText(res.location)})`);
+    } else {
+      setGpsNotice(res.error || 'GPS not captured');
+    }
   };
 
   const handlePunchOutSubmit = async (e: FormEvent) => {
@@ -218,10 +211,7 @@ export function ActiveVisitScreen({
     }
   };
 
-  const punchInFormatted = new Date(visit.checkInTime).toLocaleTimeString([], {
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  const punchInFormatted = formatIstTime(visit.checkInTime);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -284,13 +274,11 @@ export function ActiveVisitScreen({
             <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="inline-flex items-center gap-1.5 text-slate-500 font-mono tabular-nums">
                 <MapPin className="w-3.5 h-3.5 text-emerald-700" />
-                <span>
-                  {gpsLocation.lat.toFixed(4)}, {gpsLocation.lng.toFixed(4)}
-                </span>
+                <span>{formatGpsText(gpsLocation)}</span>
               </div>
               <button
                 type="button"
-                onClick={handleRefreshGps}
+                onClick={() => void handleRefreshGps()}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-medium cursor-pointer"
               >
                 <Navigation className="w-3 h-3" />

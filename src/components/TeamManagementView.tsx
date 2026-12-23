@@ -6,6 +6,7 @@ import type {
   UserAccount,
   UserRole,
 } from '../types/fieldForce';
+import {formatIstTime} from '../utils/formatters';
 
 interface TeamManagementViewProps {
   currentUser: UserAccount;
@@ -154,9 +155,10 @@ export function TeamManagementView({
             Team Users &amp; Data Reset
           </h2>
           <p className="text-sm text-slate-600 mt-0.5">
-            Maintain users directly in the Google Sheet <strong>Users</strong> tab
-            (Name, Phone Number, Password, Role) — changes sync automatically when
-            users sign in or when you click Sync below.
+            Maintain staff in the Google Sheet <strong>Users</strong> tab
+            (Name, Phone Number, Password, Role). Passwords are stored only as
+            hashes in Firestore, never sent to browsers, and a Sheet row cannot
+            promote an account to Admin.
           </p>
         </div>
         <button
@@ -190,11 +192,7 @@ export function TeamManagementView({
           </h3>
           {sheetWebhookConfig?.lastUsersSyncAt ? (
             <span className="text-[11px] font-mono text-emerald-700">
-              Users sheet synced:{' '}
-              {new Date(sheetWebhookConfig.lastUsersSyncAt).toLocaleTimeString([], {
-                hour: '2-digit',
-                minute: '2-digit',
-              })}
+              Users sheet synced: {formatIstTime(sheetWebhookConfig.lastUsersSyncAt)} IST
             </span>
           ) : sheetWebhookConfig?.lastUsersSyncError ? (
             <span className="text-[11px] text-amber-700">
@@ -398,9 +396,9 @@ export function TeamManagementView({
             Clear Operational Data
           </h3>
           <p className="text-xs text-slate-600 mt-0.5">
-            Removes all shifts, farmers, vineyard plots, visits, and expenses
-            from the app and connected Google Sheet while keeping all user
-            accounts intact.
+            Removes all shifts, farmers, vineyard plots, visits, expenses, and
+            photos from Firestore while keeping all user accounts intact. Sheet
+            tabs are not cleared automatically.
           </p>
         </div>
         <button
@@ -420,9 +418,8 @@ export function TeamManagementView({
             </h3>
             <p className="text-xs text-slate-600 leading-relaxed">
               This will permanently delete all shifts, farmers, plots, visits,
-              expenses, and route checkpoints from the app (and sync the empty
-              tables to your connected Google Sheet). User accounts will be
-              kept.
+              expenses, photos, and route points from Firestore. User accounts
+              and existing Google Sheet rows are kept.
             </p>
             <div className="flex items-center justify-end gap-3 pt-2">
               <button
