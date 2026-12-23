@@ -1,0 +1,15 @@
+{
+  "appId": "com.vitiforce.fieldforce",
+  "appName": "VitiForce",
+  "webDir": "dist",
+  "server": {
+    "url": "https://ais-pre-bwm36oppn3337je5arbyqa-946307422944.asia-southeast1.run.app",
+    "androidScheme": "https",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "backgroundColor": "#065f46"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "VitiForce — Grape Export Field Force",
+  "description": "Field force operations platform for grape exporters: farmer visits, plot-wise pruning and harvest tracking, odometer and expense photo logs, offline sync, and Google Sheets monitoring.",
+  "requestFramePermissions": ["geolocation", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

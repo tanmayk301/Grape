@@ -1,0 +1,449 @@
+import {useState, type FormEvent} from 'react';
+import {KeyRound, RefreshCw, Trash2, UserPlus} from 'lucide-react';
+import type {
+  GeneratedCredential,
+  SheetWebhookConfig,
+  UserAccount,
+  UserRole,
+} from '../types/fieldForce';
+
+interface TeamManagementViewProps {
+  currentUser: UserAccount;
+  users: UserAccount[];
+  sheetWebhookConfig?: SheetWebhookConfig;
+  onSyncUsersFromSheet: () => Promise<number>;
+  onCreateUser: (payload: {
+    name: string;
+    mobile: string;
+    email?: string;
+    role: UserRole;
+    zone: string;
+  }) => Promise<GeneratedCredential>;
+  onResetPassword: (userId: string) => Promise<GeneratedCredential>;
+  onToggleActive: (userId: string, active: boolean) => Promise<void>;
+  onDeleteUser: (userId: string) => Promise<void>;
+  onClearOperationalData: () => Promise<void>;
+  onShowCredentials: (creds: GeneratedCredential[], title: string) => void;
+}
+
+export function TeamManagementView({
+  currentUser,
+  users,
+  sheetWebhookConfig,
+  onSyncUsersFromSheet,
+  onCreateUser,
+  onResetPassword,
+  onToggleActive,
+  onDeleteUser,
+  onClearOperationalData,
+  onShowCredentials,
+}: TeamManagementViewProps) {
+  const [name, setName] = useState('');
+  const [mobile, setMobile] = useState('');
+  const [email, setEmail] = useState('');
+  const [role, setRole] = useState<UserRole>('Field Executive');
+  const [zone, setZone] = useState('Nashik Field Cluster');
+  const [creating, setCreating] = useState(false);
+  const [syncingSheet, setSyncingSheet] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [busyUserId, setBusyUserId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [clearing, setClearing] = useState(false);
+
+  const handleSyncSheet = async () => {
+    setError(null);
+    setSyncNotice(null);
+    setSyncingSheet(true);
+    try {
+      const count = await onSyncUsersFromSheet();
+      setSyncNotice(`Synced ${count} active user(s) from the Google Sheet Users tab.`);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to sync Users tab from Google Sheets.'
+      );
+    } finally {
+      setSyncingSheet(false);
+    }
+  };
+
+  const handleAddUser = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (!name.trim() || !mobile.trim()) {
+      setError('Name and mobile number are required.');
+      return;
+    }
+    setCreating(true);
+    try {
+      const cred = await onCreateUser({
+        name: name.trim(),
+        mobile: mobile.trim(),
+        email: email.trim() || undefined,
+        role,
+        zone: zone.trim() || 'Nashik Field Cluster',
+      });
+      setName('');
+      setMobile('');
+      setEmail('');
+      onShowCredentials([cred], `Account Created · ${cred.name}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to add user.');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleReset = async (user: UserAccount) => {
+    setError(null);
+    setBusyUserId(user.id);
+    try {
+      const cred = await onResetPassword(user.id);
+      onShowCredentials([cred], `New Password · ${user.name}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to reset password.');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleToggle = async (user: UserAccount) => {
+    setError(null);
+    setBusyUserId(user.id);
+    try {
+      await onToggleActive(user.id, !user.active);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update user.');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleRemove = async (user: UserAccount) => {
+    setError(null);
+    setBusyUserId(user.id);
+    try {
+      await onDeleteUser(user.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to remove user.');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleConfirmClear = async () => {
+    setClearing(true);
+    setError(null);
+    try {
+      await onClearOperationalData();
+      setConfirmClearOpen(false);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to clear operational data.'
+      );
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-semibold text-slate-900">
+            Team Users &amp; Data Reset
+          </h2>
+          <p className="text-sm text-slate-600 mt-0.5">
+            Maintain users directly in the Google Sheet <strong>Users</strong> tab
+            (Name, Phone Number, Password, Role) — changes sync automatically when
+            users sign in or when you click Sync below.
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={syncingSheet || !sheetWebhookConfig?.appsScriptUrl}
+          onClick={handleSyncSheet}
+          className="inline-flex items-center gap-2 px-4 py-2 min-h-[40px] rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${syncingSheet ? 'animate-spin' : ''}`} />
+          <span>{syncingSheet ? 'Syncing Sheet...' : 'Sync Users from Sheet'}</span>
+        </button>
+      </div>
+
+      {syncNotice && (
+        <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50 text-xs font-medium text-emerald-800">
+          {syncNotice}
+        </div>
+      )}
+
+      {error && (
+        <div className="p-3 rounded-xl border border-rose-200 bg-rose-50 text-xs font-medium text-rose-800">
+          {error}
+        </div>
+      )}
+
+      {/* Existing Users Table */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-slate-900">
+            Registered Users ({users.length})
+          </h3>
+          {sheetWebhookConfig?.lastUsersSyncAt ? (
+            <span className="text-[11px] font-mono text-emerald-700">
+              Users sheet synced:{' '}
+              {new Date(sheetWebhookConfig.lastUsersSyncAt).toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+              })}
+            </span>
+          ) : sheetWebhookConfig?.lastUsersSyncError ? (
+            <span className="text-[11px] text-amber-700">
+              {sheetWebhookConfig.lastUsersSyncError}
+            </span>
+          ) : null}
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-100 bg-slate-50/60 text-[11px] font-semibold text-slate-500">
+                <th className="py-2.5 px-5">Name</th>
+                <th className="py-2.5 px-3">Role</th>
+                <th className="py-2.5 px-3">Mobile / Login</th>
+                <th className="py-2.5 px-3">Zone</th>
+                <th className="py-2.5 px-3">Password</th>
+                <th className="py-2.5 px-3">Status</th>
+                <th className="py-2.5 px-5 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 text-xs">
+              {users.map((u) => {
+                const isSelf = u.id === currentUser.id;
+                const busy = busyUserId === u.id;
+                return (
+                  <tr key={u.id} className="hover:bg-slate-50/60">
+                    <td className="py-3 px-5">
+                      <div className="font-semibold text-slate-900">
+                        {u.name}
+                      </div>
+                      {u.email && (
+                        <div className="text-[11px] font-mono text-slate-500">
+                          {u.email}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 px-3 font-medium text-slate-700">
+                      <div>{u.role}</div>
+                      {u.source === 'sheet' && (
+                        <div className="text-[10px] text-emerald-700 font-normal">
+                          From Sheet
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 px-3 font-mono tabular-nums text-slate-700">
+                      {u.mobile}
+                    </td>
+                    <td className="py-3 px-3 text-slate-600">{u.zone}</td>
+                    <td className="py-3 px-3">
+                      <span
+                        className={
+                          u.hasPassword
+                            ? 'text-emerald-700 font-medium'
+                            : 'text-amber-700 font-medium'
+                        }
+                      >
+                        {u.hasPassword ? 'Configured' : 'Pending'}
+                      </span>
+                    </td>
+                    <td className="py-3 px-3">
+                      <span
+                        className={
+                          u.active
+                            ? 'text-emerald-700 font-medium'
+                            : 'text-slate-400 font-medium'
+                        }
+                      >
+                        {u.active ? 'Active' : 'Inactive'}
+                      </span>
+                    </td>
+                    <td className="py-3 px-5">
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleReset(u)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[34px] rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <KeyRound className="w-3.5 h-3.5 text-emerald-700" />
+                          <span>New Password</span>
+                        </button>
+                        {!isSelf && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleToggle(u)}
+                              className="px-2.5 py-1.5 min-h-[34px] rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-600 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                            >
+                              {u.active ? 'Deactivate' : 'Activate'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleRemove(u)}
+                              aria-label={`Remove ${u.name}`}
+                              className="p-2 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer disabled:opacity-50"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Add Team User Form */}
+      <section className="bg-white border border-slate-200 rounded-xl p-5">
+        <div className="flex items-center gap-2 mb-4">
+          <UserPlus className="w-4 h-4 text-emerald-800" />
+          <h3 className="text-sm font-semibold text-slate-900">Add New User</h3>
+        </div>
+        <form
+          onSubmit={handleAddUser}
+          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end"
+        >
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Full Name
+            </label>
+            <input
+              type="text"
+              required
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="e.g. Rohan Patil"
+              className="w-full px-3 py-2 min-h-[40px] text-sm border border-slate-200 rounded-lg"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Mobile Number
+            </label>
+            <input
+              type="tel"
+              required
+              value={mobile}
+              onChange={(e) => setMobile(e.target.value)}
+              placeholder="+91 98220 00000"
+              className="w-full px-3 py-2 min-h-[40px] text-sm border border-slate-200 rounded-lg"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Email (Optional)
+            </label>
+            <input
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="Optional"
+              className="w-full px-3 py-2 min-h-[40px] text-sm border border-slate-200 rounded-lg"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Role
+            </label>
+            <select
+              value={role}
+              onChange={(e) => setRole(e.target.value as UserRole)}
+              className="w-full px-3 py-2 min-h-[40px] text-sm border border-slate-200 rounded-lg bg-white"
+            >
+              <option value="Field Executive">Field Executive</option>
+              <option value="Admin">Admin</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Zone
+            </label>
+            <input
+              type="text"
+              value={zone}
+              onChange={(e) => setZone(e.target.value)}
+              className="w-full px-3 py-2 min-h-[40px] text-sm border border-slate-200 rounded-lg"
+            />
+          </div>
+          <div>
+            <button
+              type="submit"
+              disabled={creating}
+              className="w-full min-h-[40px] px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-medium cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            >
+              {creating ? 'Adding...' : 'Add & Generate Password'}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      {/* Clear Operational Data */}
+      <section className="bg-white border border-rose-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h3 className="text-sm font-semibold text-slate-900">
+            Clear Operational Data
+          </h3>
+          <p className="text-xs text-slate-600 mt-0.5">
+            Removes all shifts, farmers, vineyard plots, visits, and expenses
+            from the app and connected Google Sheet while keeping all user
+            accounts intact.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setConfirmClearOpen(true)}
+          className="px-4 py-2 min-h-[40px] rounded-lg border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
+        >
+          Clear All Data
+        </button>
+      </section>
+
+      {confirmClearOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-md p-6 space-y-4 shadow-xl">
+            <h3 className="text-base font-semibold text-slate-900">
+              Clear all operational records?
+            </h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              This will permanently delete all shifts, farmers, plots, visits,
+              expenses, and route checkpoints from the app (and sync the empty
+              tables to your connected Google Sheet). User accounts will be
+              kept.
+            </p>
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmClearOpen(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={clearing}
+                onClick={handleConfirmClear}
+                className="px-4 py-2 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {clearing ? 'Clearing...' : 'Yes, Clear All Data'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
