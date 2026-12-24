@@ -118,6 +118,15 @@ const TAB_HEADERS = {
   ]
 };
 
+const INDIA_TIME_ZONE = 'Asia/Kolkata';
+const TIME_FORMAT = 'dd-mm-yyyy hh:mm am/pm';
+const TIME_COLUMNS = {
+  Shifts_Odometer: ['Start Time', 'End Time'],
+  Plot_Visits: ['Punch In Time', 'Punch Out Time'],
+  Field_Expenses: ['Decided At'],
+  GPS_Route_Log: ['Timestamp']
+};
+
 function jsonResponse(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj))
     .setMimeType(ContentService.MimeType.JSON);
@@ -144,6 +153,46 @@ function safeCell(val) {
     return "'" + s;
   }
   return s;
+}
+
+// The app sends times in UTC (2026-12-24T07:28:37.521Z). A real date value lets the
+// Sheet show Indian time and still sort and filter by it.
+function toSheetTime(val) {
+  if (typeof val !== 'string' || !/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}/.test(val)) return val;
+  const date = new Date(val);
+  return isNaN(date.getTime()) ? val : date;
+}
+
+function timeColumnNumbers(tabName) {
+  return (TIME_COLUMNS[tabName] || []).map(function(header) {
+    return TAB_HEADERS[tabName].indexOf(header) + 1;
+  });
+}
+
+function useIndianTimeZone(ss) {
+  if (ss.getSpreadsheetTimeZone() !== INDIA_TIME_ZONE) {
+    ss.setSpreadsheetTimeZone(INDIA_TIME_ZONE);
+  }
+}
+
+// Runs once: changes the UTC times already in the Sheet to Indian time
+function convertOldTimesOnce() {
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty('TIMES_CONVERTED') === 'yes') return;
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  useIndianTimeZone(ss);
+  Object.keys(TIME_COLUMNS).forEach(function(tabName) {
+    const sheet = findSheetCaseInsensitive(ss, tabName);
+    if (!sheet || sheet.getLastRow() < 2 || !hasHeaders(sheet, TAB_HEADERS[tabName])) return;
+    timeColumnNumbers(tabName).forEach(function(col) {
+      const range = sheet.getRange(2, col, sheet.getLastRow() - 1, 1);
+      range.setValues(range.getValues().map(function(row) {
+        return [toSheetTime(row[0])];
+      }));
+      range.setNumberFormat(TIME_FORMAT);
+    });
+  });
+  props.setProperty('TIMES_CONVERTED', 'yes');
 }
 
 function onOpen() {
@@ -199,6 +248,7 @@ function ensureSheet(tabName) {
 }
 
 function ensureAllTabsAndHeaders() {
+  useIndianTimeZone(SpreadsheetApp.getActiveSpreadsheet());
   Object.keys(TAB_HEADERS).forEach(function(tabName) {
     ensureSheet(tabName);
   });
@@ -301,6 +351,7 @@ function upsertRowsByKey(tabName, incomingRows) {
   if (!incomingRows || incomingRows.length === 0) return 0;
   const sheet = ensureSheet(tabName);
   const headers = TAB_HEADERS[tabName];
+  const timeCols = timeColumnNumbers(tabName);
   const lastRow = sheet.getLastRow();
   const keyToRowNum = {};
 
@@ -323,7 +374,9 @@ function upsertRowsByKey(tabName, incomingRows) {
     // Normalize row width to header count and escape formula-injection characters
     const normalized = new Array(headers.length);
     for (let c = 0; c < headers.length; c++) {
-      normalized[c] = c < row.length ? safeCell(row[c]) : '';
+      const value = c < row.length ? row[c] : '';
+      const time = timeCols.indexOf(c + 1) !== -1 ? toSheetTime(value) : value;
+      normalized[c] = time instanceof Date ? time : safeCell(value);
     }
 
     if (keyToRowNum[key]) {
@@ -338,7 +391,13 @@ function upsertRowsByKey(tabName, incomingRows) {
 
   if (toAppend.length > 0) {
     const startRow = sheet.getLastRow() + 1;
+    // A new Sheet tab has 1000 rows, so add more before writing past the end
+    const missingRows = startRow + toAppend.length - 1 - sheet.getMaxRows();
+    if (missingRows > 0) sheet.insertRowsAfter(sheet.getMaxRows(), missingRows);
     sheet.getRange(startRow, 1, toAppend.length, headers.length).setValues(toAppend);
+    timeCols.forEach(function(col) {
+      sheet.getRange(startRow, col, toAppend.length, 1).setNumberFormat(TIME_FORMAT);
+    });
   }
   return changed;
 }
@@ -383,6 +442,7 @@ function doPost(e) {
 
     lock = LockService.getScriptLock();
     lock.waitLock(20000);
+    convertOldTimesOnce();
 
     if (payload.action === 'getUsers') {
       const users = readUsersFromSheet();
@@ -638,11 +698,16 @@ function getMonitoringMapData() {
   function readObjects(tabName) {
     const s = findSheetCaseInsensitive(ss, tabName);
     if (!s || s.getLastRow() < 2) return [];
-    const values = s.getDataRange().getValues();
+    const range = s.getDataRange();
+    const values = range.getValues();
+    const shown = range.getDisplayValues();
     const headers = values[0];
-    return values.slice(1).map(function(row) {
+    return values.slice(1).map(function(row, r) {
       const obj = {};
-      headers.forEach(function(h, idx) { obj[h] = row[idx]; });
+      // Date values can't be passed to the map window, so send them as shown in the Sheet
+      headers.forEach(function(h, idx) {
+        obj[h] = row[idx] instanceof Date ? shown[r + 1][idx] : row[idx];
+      });
       return obj;
     });
   }
