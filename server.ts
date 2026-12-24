@@ -3100,10 +3100,18 @@ async function createApp() {
             .json({error: 'A user with this mobile number already exists.'});
         }
 
-        const rawPassword =
-          typeof password === 'string' && password.trim().length >= 6
-            ? password.trim()
-            : generateTemporaryPassword(10);
+        const trimmedPassword = typeof password === 'string' ? password.trim() : '';
+        if (trimmedPassword && trimmedPassword.length < 6) {
+          return res
+            .status(400)
+            .json({error: 'Custom password must be at least 6 characters.'});
+        }
+        if (trimmedPassword.length > 128) {
+          return res
+            .status(400)
+            .json({error: 'Password must be 128 characters or fewer.'});
+        }
+        const rawPassword = trimmedPassword || generateTemporaryPassword(10);
         const hashed = hashPassword(rawPassword);
 
         const newUser: StoredUser = {
@@ -3166,10 +3174,18 @@ async function createApp() {
         }
 
         const {password} = (req.body || {}) as {password?: string};
-        const nextPassword =
-          typeof password === 'string' && password.trim().length >= 6
-            ? password.trim()
-            : generateTemporaryPassword(10);
+        const trimmedPassword = typeof password === 'string' ? password.trim() : '';
+        if (trimmedPassword && trimmedPassword.length < 6) {
+          return res
+            .status(400)
+            .json({error: 'Custom password must be at least 6 characters.'});
+        }
+        if (trimmedPassword.length > 128) {
+          return res
+            .status(400)
+            .json({error: 'Password must be 128 characters or fewer.'});
+        }
+        const nextPassword = trimmedPassword || generateTemporaryPassword(10);
 
         const hashed = hashPassword(nextPassword);
         const nextVersion = (target.tokenVersion || 1) + 1;
@@ -3183,6 +3199,8 @@ async function createApp() {
           {merge: true}
         );
         await revokeAllUserSessions(userId);
+        if (target.mobile) await clearFailedLogins(target.mobile);
+        if (target.email) await clearFailedLogins(target.email);
 
         const updatedList = await listAllUsers();
         const refreshed = updatedList.find((u) => u.id === userId) || target;

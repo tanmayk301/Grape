@@ -1,5 +1,5 @@
 import {useState, type FormEvent} from 'react';
-import {KeyRound, RefreshCw, Trash2, UserPlus} from 'lucide-react';
+import {Eye, EyeOff, KeyRound, RefreshCw, Trash2, UserPlus, X} from 'lucide-react';
 import type {
   GeneratedCredential,
   SheetWebhookConfig,
@@ -19,8 +19,9 @@ interface TeamManagementViewProps {
     email?: string;
     role: UserRole;
     zone: string;
+    password?: string;
   }) => Promise<GeneratedCredential>;
-  onResetPassword: (userId: string) => Promise<GeneratedCredential>;
+  onResetPassword: (userId: string, password?: string) => Promise<GeneratedCredential>;
   onUpdateUser: (
     userId: string,
     changes: {active?: boolean; petrolRatePerKm?: number}
@@ -91,11 +92,17 @@ export function TeamManagementView({
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<UserRole>('Field Executive');
   const [zone, setZone] = useState('Nashik Field Cluster');
+  const [newUserPassword, setNewUserPassword] = useState('');
+  const [showNewUserPassword, setShowNewUserPassword] = useState(false);
   const [creating, setCreating] = useState(false);
   const [syncingSheet, setSyncingSheet] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [passwordTarget, setPasswordTarget] = useState<UserAccount | null>(null);
+  const [customPassword, setCustomPassword] = useState('');
+  const [showCustomPassword, setShowCustomPassword] = useState(false);
+  const [passwordModalError, setPasswordModalError] = useState<string | null>(null);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
 
@@ -122,6 +129,11 @@ export function TeamManagementView({
       setError('Name and mobile number are required.');
       return;
     }
+    const trimmedPw = newUserPassword.trim();
+    if (trimmedPw && trimmedPw.length < 6) {
+      setError('Custom password must be at least 6 characters.');
+      return;
+    }
     setCreating(true);
     try {
       const cred = await onCreateUser({
@@ -130,10 +142,13 @@ export function TeamManagementView({
         email: email.trim() || undefined,
         role,
         zone: zone.trim() || 'Nashik Field Cluster',
+        password: trimmedPw || undefined,
       });
       setName('');
       setMobile('');
       setEmail('');
+      setNewUserPassword('');
+      setShowNewUserPassword(false);
       onShowCredentials([cred], `Account Created · ${cred.name}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to add user.');
@@ -142,14 +157,41 @@ export function TeamManagementView({
     }
   };
 
-  const handleReset = async (user: UserAccount) => {
+  const openPasswordModal = (user: UserAccount) => {
+    setPasswordTarget(user);
+    setCustomPassword('');
+    setShowCustomPassword(false);
+    setPasswordModalError(null);
+  };
+
+  const handleSavePassword = async (mode: 'custom' | 'generate') => {
+    if (!passwordTarget) return;
+    const target = passwordTarget;
+    setPasswordModalError(null);
     setError(null);
-    setBusyUserId(user.id);
+    const trimmed = customPassword.trim();
+    if (mode === 'custom' && trimmed.length < 6) {
+      setPasswordModalError('Password must be at least 6 characters.');
+      return;
+    }
+    setBusyUserId(target.id);
     try {
-      const cred = await onResetPassword(user.id);
-      onShowCredentials([cred], `New Password · ${user.name}`);
+      const cred = await onResetPassword(
+        target.id,
+        mode === 'custom' ? trimmed : undefined
+      );
+      setPasswordTarget(null);
+      setCustomPassword('');
+      onShowCredentials(
+        [cred],
+        mode === 'custom'
+          ? `Password Updated · ${target.name}`
+          : `New Password · ${target.name}`
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to reset password.');
+      setPasswordModalError(
+        err instanceof Error ? err.message : 'Unable to update password.'
+      );
     } finally {
       setBusyUserId(null);
     }
@@ -327,12 +369,12 @@ export function TeamManagementView({
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => handleReset(u)}
+                          onClick={() => openPasswordModal(u)}
                           hidden={u.id === 'usr-admin'}
                           className="[&[hidden]]:hidden inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[34px] rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer disabled:opacity-50 whitespace-nowrap"
                         >
                           <KeyRound className="w-3.5 h-3.5 text-emerald-700" />
-                          <span>New Password</span>
+                          <span>Set Password</span>
                         </button>
                         {!isSelf && (
                           <>
@@ -373,7 +415,7 @@ export function TeamManagementView({
         </div>
         <form
           onSubmit={handleAddUser}
-          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end"
+          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end"
         >
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -437,13 +479,42 @@ export function TeamManagementView({
               className="w-full px-3 py-2 min-h-[40px] text-sm border border-slate-200 rounded-lg"
             />
           </div>
+          <div className="sm:col-span-2 lg:col-span-2">
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Password (Optional — leave blank to auto-generate)
+            </label>
+            <div className="relative">
+              <input
+                type={showNewUserPassword ? 'text' : 'password'}
+                value={newUserPassword}
+                onChange={(e) => setNewUserPassword(e.target.value)}
+                minLength={6}
+                maxLength={128}
+                autoComplete="new-password"
+                placeholder="Min 6 characters or leave blank"
+                className="w-full px-3 py-2 pr-10 min-h-[40px] text-sm border border-slate-200 rounded-lg"
+              />
+              <button
+                type="button"
+                onClick={() => setShowNewUserPassword((prev) => !prev)}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                aria-label={showNewUserPassword ? 'Hide password' : 'Show password'}
+              >
+                {showNewUserPassword ? (
+                  <EyeOff className="w-4 h-4" />
+                ) : (
+                  <Eye className="w-4 h-4" />
+                )}
+              </button>
+            </div>
+          </div>
           <div>
             <button
               type="submit"
               disabled={creating}
               className="w-full min-h-[40px] px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-medium cursor-pointer disabled:opacity-50 whitespace-nowrap"
             >
-              {creating ? 'Adding...' : 'Add & Generate Password'}
+              {creating ? 'Adding...' : 'Add User'}
             </button>
           </div>
         </form>
@@ -499,6 +570,109 @@ export function TeamManagementView({
               </button>
             </div>
           </div>
+        </div>
+      )}
+      {passwordTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSavePassword('custom');
+            }}
+            className="bg-white border border-slate-200 rounded-2xl w-full max-w-md p-6 space-y-4 shadow-xl"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Set Password · {passwordTarget.name}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5 font-mono">
+                  Login: {passwordTarget.email || passwordTarget.mobile}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPasswordTarget(null)}
+                aria-label="Close"
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Enter a custom password (at least 6 characters) or generate a
+              random one. Existing sessions for this user will be signed out and
+              any failed-login lock will be cleared.
+            </p>
+
+            <div>
+              <label
+                htmlFor="custom-user-password"
+                className="block text-xs font-medium text-slate-700 mb-1"
+              >
+                Custom Password
+              </label>
+              <div className="relative">
+                <input
+                  id="custom-user-password"
+                  type={showCustomPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  autoFocus
+                  value={customPassword}
+                  onChange={(e) => setCustomPassword(e.target.value)}
+                  maxLength={128}
+                  placeholder="Enter at least 6 characters"
+                  className="w-full px-3 py-2.5 pr-10 min-h-[42px] text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowCustomPassword((prev) => !prev)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                  aria-label={showCustomPassword ? 'Hide password' : 'Show password'}
+                >
+                  {showCustomPassword ? (
+                    <EyeOff className="w-4 h-4" />
+                  ) : (
+                    <Eye className="w-4 h-4" />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {passwordModalError && (
+              <p className="text-xs font-medium text-rose-700">
+                {passwordModalError}
+              </p>
+            )}
+
+            <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2 pt-2">
+              <button
+                type="button"
+                disabled={busyUserId === passwordTarget.id}
+                onClick={() => void handleSavePassword('generate')}
+                className="px-3.5 py-2 min-h-[40px] rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer disabled:opacity-50"
+              >
+                Generate Random
+              </button>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPasswordTarget(null)}
+                  className="px-3.5 py-2 min-h-[40px] text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busyUserId === passwordTarget.id || customPassword.trim().length < 6}
+                  className="px-4 py-2 min-h-[40px] rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {busyUserId === passwordTarget.id ? 'Saving...' : 'Save Password'}
+                </button>
+              </div>
+            </div>
+          </form>
         </div>
       )}
     </div>

@@ -1,5 +1,5 @@
 import {useEffect, useMemo, useState, type ChangeEvent, type FormEvent} from 'react';
-import {Camera, Clock, LogOut, MapPin, Navigation, WifiOff, X} from 'lucide-react';
+import {Camera, Clock, LogOut, WifiOff, X} from 'lucide-react';
 import {
   EXPORT_GRADE_OPTIONS,
   type ExportGrade,
@@ -14,7 +14,6 @@ import {
   captureDeviceGps,
   compressImageFileToDataUrl,
   daysBetween,
-  formatGpsText,
   formatIstTime,
 } from '../utils/formatters';
 
@@ -79,7 +78,6 @@ export function ActiveVisitScreen({
     visit.photoFileName
   );
   const [gpsLocation, setGpsLocation] = useState(visit.gpsLocation);
-  const [gpsNotice, setGpsNotice] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -175,18 +173,6 @@ export function ActiveVisitScreen({
     });
   };
 
-  const handleRefreshGps = async () => {
-    setGpsNotice('Updating GPS...');
-    const res = await captureDeviceGps(10000);
-    if (res.location) {
-      setGpsLocation(res.location);
-      onUpdateDraft(visit.id, {gpsLocation: res.location});
-      setGpsNotice(`GPS updated (${formatGpsText(res.location)})`);
-    } else {
-      setGpsNotice(res.error || 'GPS not captured');
-    }
-  };
-
   const handlePunchOutSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
@@ -196,12 +182,16 @@ export function ActiveVisitScreen({
     }
     setSubmitting(true);
     try {
+      let resolvedGps = gpsLocation;
+      if (!resolvedGps) {
+        resolvedGps = (await captureDeviceGps(3500)).location;
+      }
       await onPunchOut(visit.id, {
         notes,
         photoDataUrl,
         photoFileName,
         plotsInspected: includedSnapshots,
-        gpsLocation,
+        gpsLocation: resolvedGps,
       });
     } catch (err) {
       setErrorMsg(
@@ -270,22 +260,6 @@ export function ActiveVisitScreen({
                 {visit.visitType}
               </span>
             </div>
-
-            <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="inline-flex items-center gap-1.5 text-slate-500 font-mono tabular-nums">
-                <MapPin className="w-3.5 h-3.5 text-emerald-700" />
-                <span>{formatGpsText(gpsLocation)}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => void handleRefreshGps()}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-medium cursor-pointer"
-              >
-                <Navigation className="w-3 h-3" />
-                <span>Update GPS</span>
-              </button>
-            </div>
-            {gpsNotice && <p className="text-[11px] text-slate-500">{gpsNotice}</p>}
           </section>
 
           {/* Inspected Plots */}

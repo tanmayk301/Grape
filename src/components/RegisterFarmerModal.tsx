@@ -1,4 +1,4 @@
-import {useEffect, useState, type FormEvent} from 'react';
+import {useEffect, useRef, useState, type FormEvent} from 'react';
 import {Plus, Trash2, UserPlus} from 'lucide-react';
 import {
   EXPORT_GRADE_OPTIONS,
@@ -12,7 +12,6 @@ import {
   addDaysToIsoDate,
   captureDeviceGps,
   daysBetween,
-  formatGpsText,
 } from '../utils/formatters';
 
 interface RegisterFarmerModalProps {
@@ -86,31 +85,27 @@ export function RegisterFarmerModal({
     createDefaultPlot(1),
   ]);
   const [gpsLocation, setGpsLocation] = useState<LatLng | null>(null);
-  const [gpsStatus, setGpsStatus] = useState<string>('Acquiring phone GPS...');
-  const [capturingGps, setCapturingGps] = useState(false);
+  const gpsPromiseRef = useRef<Promise<LatLng | null> | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
-  const runGpsCapture = async () => {
-    setCapturingGps(true);
-    setGpsStatus('Acquiring phone GPS...');
-    const res = await captureDeviceGps(10000);
-    setGpsLocation(res.location);
-    setGpsStatus(
-      res.location
-        ? `Live GPS captured (${formatGpsText(res.location)})`
-        : res.error || 'GPS not captured'
-    );
-    setCapturingGps(false);
-  };
-
   useEffect(() => {
     if (open) {
+      let active = true;
       setSubmitError(null);
-      void runGpsCapture();
-    } else {
-      setGpsLocation(null);
+      const promise = captureDeviceGps(10000).then((res) => {
+        if (active && res.location) {
+          setGpsLocation(res.location);
+        }
+        return res.location;
+      });
+      gpsPromiseRef.current = promise;
+      return () => {
+        active = false;
+      };
     }
+    setGpsLocation(null);
+    gpsPromiseRef.current = null;
   }, [open]);
 
   if (!open) return null;
@@ -129,6 +124,16 @@ export function RegisterFarmerModal({
     }
     setSubmitting(true);
     try {
+      let resolvedGps = gpsLocation;
+      if (!resolvedGps && gpsPromiseRef.current) {
+        resolvedGps = await Promise.race<LatLng | null>([
+          gpsPromiseRef.current,
+          new Promise<LatLng | null>((resolve) => setTimeout(() => resolve(null), 3500)),
+        ]);
+      }
+      if (!resolvedGps) {
+        resolvedGps = (await captureDeviceGps(3500)).location;
+      }
       const created = await onCreateFarmer({
         farmerName: farmerName.trim(),
         mobile: mobile.trim(),
@@ -136,7 +141,7 @@ export function RegisterFarmerModal({
         taluka: taluka.trim(),
         district: district.trim(),
         soilType,
-        gpsLocation,
+        gpsLocation: resolvedGps,
         plots: newPlots,
       });
 
@@ -265,26 +270,6 @@ export function RegisterFarmerModal({
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
               />
             </div>
-          </div>
-
-          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="space-y-0.5">
-              <div className="font-semibold text-slate-800">
-                Phone GPS Location:{' '}
-                <span className="font-mono font-normal text-slate-700">
-                  {formatGpsText(gpsLocation)}
-                </span>
-              </div>
-              <div className="text-[11px] text-slate-500">{gpsStatus}</div>
-            </div>
-            <button
-              type="button"
-              onClick={() => void runGpsCapture()}
-              disabled={capturingGps}
-              className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 cursor-pointer disabled:opacity-50"
-            >
-              {capturingGps ? 'Capturing...' : 'Capture GPS Again'}
-            </button>
           </div>
 
           <div className="pt-4 border-t border-slate-200">

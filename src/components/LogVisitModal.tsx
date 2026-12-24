@@ -1,12 +1,12 @@
-import {useEffect, useMemo, useState, type FormEvent} from 'react';
-import {Gauge, LogIn, Navigation, Play, UserPlus} from 'lucide-react';
+import {useEffect, useMemo, useRef, useState, type FormEvent} from 'react';
+import {Check, Gauge, LogIn, Play, Search, UserPlus, X} from 'lucide-react';
 import {
   type Farmer,
   type LatLng,
   type PlotVisitSnapshot,
   type VisitType,
 } from '../types/fieldForce';
-import {captureDeviceGps, formatGpsText} from '../utils/formatters';
+import {captureDeviceGps} from '../utils/formatters';
 
 interface LogVisitModalProps {
   open: boolean;
@@ -44,53 +44,80 @@ export function LogVisitModal({
   onOpenRegisterFarmer,
   onPunchInVisit,
 }: LogVisitModalProps) {
-  const [farmerId, setFarmerId] = useState(initialFarmerId || farmers[0]?.id || '');
+  const [farmerId, setFarmerId] = useState(initialFarmerId || '');
+  const [searchQuery, setSearchQuery] = useState('');
   const [visitType, setVisitType] = useState<VisitType>(
     'Deal Finalization / Negotiation'
   );
   const [gpsLocation, setGpsLocation] = useState<LatLng | null>(null);
-  const [gpsNotice, setGpsNotice] = useState<string | null>(null);
-  const [capturingGps, setCapturingGps] = useState(false);
+  const gpsPromiseRef = useRef<Promise<LatLng | null> | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const selectedFarmer = useMemo(
-    () => farmers.find((f) => f.id === farmerId) || farmers[0],
+    () => farmers.find((f) => f.id === farmerId) || null,
     [farmers, farmerId]
   );
 
-  const handleCaptureBrowserGps = async () => {
-    setCapturingGps(true);
-    setGpsNotice('Acquiring live phone GPS...');
-    const res = await captureDeviceGps(10000);
-    setGpsLocation(res.location);
-    setGpsNotice(
-      res.location
-        ? `Live GPS captured (${formatGpsText(res.location)})`
-        : res.error || 'GPS not captured'
-    );
-    setCapturingGps(false);
-  };
+  const filteredFarmers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const qDigits = q.replace(/\D/g, '');
+    if (!q) return farmers;
+    return farmers.filter((f) => {
+      const nameMatch = f.farmerName.toLowerCase().includes(q);
+      const mobileLower = f.mobile.toLowerCase();
+      const mobileDigits = f.mobile.replace(/\D/g, '');
+      const mobileMatch =
+        mobileLower.includes(q) || (qDigits.length > 0 && mobileDigits.includes(qDigits));
+      const villageMatch = f.village.toLowerCase().includes(q);
+      return nameMatch || mobileMatch || villageMatch;
+    });
+  }, [farmers, searchQuery]);
 
   useEffect(() => {
     if (initialFarmerId) {
       setFarmerId(initialFarmerId);
-    } else if (!farmerId && farmers[0]?.id) {
-      setFarmerId(farmers[0].id);
     }
-  }, [initialFarmerId, farmers, farmerId]);
+  }, [initialFarmerId]);
 
   useEffect(() => {
     if (open) {
-      void handleCaptureBrowserGps();
-    } else {
-      setSubmitError(null);
-      setGpsNotice(null);
-      setGpsLocation(null);
+      let active = true;
+      const promise = captureDeviceGps(10000).then((res) => {
+        if (active && res.location) {
+          setGpsLocation(res.location);
+        }
+        return res.location;
+      });
+      gpsPromiseRef.current = promise;
+      return () => {
+        active = false;
+      };
     }
-  }, [open]);
+    setSubmitError(null);
+    setSearchQuery('');
+    setGpsLocation(null);
+    gpsPromiseRef.current = null;
+    if (!initialFarmerId) {
+      setFarmerId('');
+    }
+  }, [open, initialFarmerId]);
 
   if (!open) return null;
+
+  const resolveBackgroundGps = async (): Promise<LatLng | null> => {
+    if (gpsLocation) return gpsLocation;
+    const pending = gpsPromiseRef.current;
+    if (pending) {
+      const waited = await Promise.race<LatLng | null>([
+        pending,
+        new Promise<LatLng | null>((resolve) => setTimeout(() => resolve(null), 3500)),
+      ]);
+      if (waited) return waited;
+    }
+    const retry = await captureDeviceGps(3500);
+    return retry.location;
+  };
 
   const handlePunchIn = async (e: FormEvent) => {
     e.preventDefault();
@@ -100,7 +127,7 @@ export function LogVisitModal({
       return;
     }
     if (!selectedFarmer) {
-      setSubmitError('Select a farmer or register a new farmer first.');
+      setSubmitError('Select a farmer from the list or register a new farmer first.');
       return;
     }
     if (selectedFarmer.plots.length === 0) {
@@ -124,11 +151,12 @@ export function LogVisitModal({
 
     setSubmitting(true);
     try {
+      const resolvedGps = await resolveBackgroundGps();
       await onPunchInVisit({
         farmerId: selectedFarmer.id,
         visitType,
         checkInTime: new Date().toISOString(),
-        gpsLocation,
+        gpsLocation: resolvedGps,
         plotsInspected: snapshots,
         notes: '',
       });
@@ -218,7 +246,7 @@ export function LogVisitModal({
               Select Farmer &amp; Punch In
             </h3>
             <p className="text-xs text-slate-500">
-              Pick the farmer first (or register a new farmer), then tap Punch In.
+              Search and tap a farmer below (or register a new farmer), then tap Punch In.
             </p>
           </div>
           <button
@@ -231,32 +259,87 @@ export function LogVisitModal({
         </div>
 
         <form onSubmit={handlePunchIn} className="p-6 overflow-y-auto space-y-5">
-          {/* Step 1: Select Farmer or Register New Farmer */}
-          <div className="space-y-2">
+          {/* Step 1: Search & Select Farmer */}
+          <div className="space-y-2.5">
             <label
-              htmlFor="visit-farmer-select"
+              htmlFor="visit-farmer-search"
               className="block text-xs font-semibold text-slate-700"
             >
               1. Farmer
             </label>
-            <select
-              id="visit-farmer-select"
-              value={selectedFarmer?.id || ''}
-              onChange={(e) => setFarmerId(e.target.value)}
-              disabled={farmers.length === 0}
-              className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600 disabled:bg-slate-100 disabled:text-slate-500"
-            >
-              {farmers.length === 0 ? (
-                <option value="">No farmers registered yet</option>
-              ) : (
-                farmers.map((f) => (
-                  <option key={f.id} value={f.id}>
-                    {f.farmerName} · {f.village} ({f.plots.length} plot
-                    {f.plots.length === 1 ? '' : 's'})
-                  </option>
-                ))
+
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                id="visit-farmer-search"
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search by farmer name or phone number..."
+                className="w-full pl-9 pr-9 py-2.5 min-h-[42px] text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear search"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               )}
-            </select>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 overflow-hidden bg-white">
+              {farmers.length === 0 ? (
+                <div className="px-4 py-6 text-center text-xs text-slate-500">
+                  No farmers registered yet.
+                </div>
+              ) : filteredFarmers.length === 0 ? (
+                <div className="px-4 py-6 text-center text-xs text-slate-500">
+                  No farmers match &ldquo;{searchQuery.trim()}&rdquo;.
+                </div>
+              ) : (
+                <ul
+                  role="listbox"
+                  aria-label="Registered farmers"
+                  className="max-h-56 overflow-y-auto divide-y divide-slate-100"
+                >
+                  {filteredFarmers.map((f) => {
+                    const isSelected = selectedFarmer?.id === f.id;
+                    return (
+                      <li key={f.id}>
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          onClick={() => setFarmerId(f.id)}
+                          className={`w-full px-4 py-3 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-emerald-50 text-emerald-950'
+                              : 'hover:bg-slate-50 text-slate-900'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-sm font-semibold truncate">
+                              {f.farmerName}
+                            </div>
+                            <div className="text-xs font-mono tabular-nums text-slate-600 mt-0.5">
+                              {f.mobile}
+                            </div>
+                          </div>
+                          {isSelected && (
+                            <span className="w-6 h-6 rounded-full bg-emerald-700 text-white flex items-center justify-center shrink-0">
+                              <Check className="w-3.5 h-3.5" />
+                            </span>
+                          )}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
 
             <button
               type="button"
@@ -270,7 +353,7 @@ export function LogVisitModal({
 
           {/* Step 2: Farmer Details Preview */}
           {selectedFarmer && (
-            <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-2.5 text-xs">
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-2 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="font-semibold text-sm text-slate-900">
                   {selectedFarmer.farmerName}
@@ -285,28 +368,15 @@ export function LogVisitModal({
                   {selectedFarmer.soilType}
                 </strong>
               </div>
-              <div className="pt-2 border-t border-slate-200/80 flex flex-wrap gap-2 text-[11px] text-slate-700">
-                {selectedFarmer.plots.map((p) => (
-                  <span key={p.id} className="font-mono">
-                    {p.plotCode}: {p.varietyName} ({p.exportGrade})
-                  </span>
-                ))}
-              </div>
-              <div className="pt-2 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2">
-                <span className="font-mono tabular-nums text-slate-600">
-                  GPS: {formatGpsText(gpsLocation)}
-                </span>
-                <button
-                  type="button"
-                  disabled={capturingGps}
-                  onClick={() => void handleCaptureBrowserGps()}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 cursor-pointer disabled:opacity-50"
-                >
-                  <Navigation className="w-3 h-3" />
-                  <span>{capturingGps ? 'Capturing...' : 'Use My GPS'}</span>
-                </button>
-              </div>
-              {gpsNotice && <p className="text-[11px] text-slate-500">{gpsNotice}</p>}
+              {selectedFarmer.plots.length > 0 && (
+                <div className="pt-2 border-t border-slate-200/80 flex flex-wrap gap-2 text-[11px] text-slate-700">
+                  {selectedFarmer.plots.map((p) => (
+                    <span key={p.id} className="font-mono">
+                      {p.plotCode}: {p.varietyName} ({p.exportGrade})
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 

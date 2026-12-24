@@ -503,12 +503,12 @@ function doPost(e) {
       );
       const lat = v.gpsLocation && v.gpsLocation.lat !== undefined ? v.gpsLocation.lat : '';
       const lng = v.gpsLocation && v.gpsLocation.lng !== undefined ? v.gpsLocation.lng : '';
-      (v.plotsInspected || []).forEach(function(p) {
-        const key = String(v.id) + '__' + String(p.plotId);
+      const inspectedPlots = Array.isArray(v.plotsInspected) ? v.plotsInspected : [];
+      if (inspectedPlots.length === 0) {
         visitRows.push([
-          key,
+          String(v.id) + '__visit',
           v.id,
-          p.plotId,
+          '',
           v.officerName || '',
           v.checkInTime || '',
           v.checkOutTime || '',
@@ -517,22 +517,53 @@ function doPost(e) {
           v.farmerMobile || '',
           v.village || '',
           v.visitType || '',
-          p.plotCode || '',
-          p.plotName || '',
-          p.varietyName || '',
-          p.dateOfPruning || '',
-          p.maturityDays || '',
-          p.dateOfHarvest || '',
-          p.stage || '',
-          p.expectedHarvestYieldMt > 0 ? p.expectedHarvestYieldMt : '',
-          p.brixLevel > 0 ? p.brixLevel : '',
-          p.exportGrade || '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
           lat,
           lng,
           v.notes || '',
           visitLink
         ]);
-      });
+      } else {
+        inspectedPlots.forEach(function(p) {
+          const key = String(v.id) + '__' + String(p.plotId);
+          visitRows.push([
+            key,
+            v.id,
+            p.plotId,
+            v.officerName || '',
+            v.checkInTime || '',
+            v.checkOutTime || '',
+            v.status || (v.checkOutTime ? 'Completed' : 'In Progress'),
+            v.farmerName || '',
+            v.farmerMobile || '',
+            v.village || '',
+            v.visitType || '',
+            p.plotCode || '',
+            p.plotName || '',
+            p.varietyName || '',
+            p.dateOfPruning || '',
+            p.maturityDays || '',
+            p.dateOfHarvest || '',
+            p.stage || '',
+            p.expectedHarvestYieldMt > 0 ? p.expectedHarvestYieldMt : '',
+            p.brixLevel > 0 ? p.brixLevel : '',
+            p.exportGrade || '',
+            lat,
+            lng,
+            v.notes || '',
+            visitLink
+          ]);
+        });
+      }
     });
     upsertRowsByKey('Plot_Visits', visitRows);
 

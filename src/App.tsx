@@ -1560,6 +1560,7 @@ export default function App() {
       email?: string;
       role: UserRole;
       zone: string;
+      password?: string;
     }): Promise<GeneratedCredential> => {
       const res = await fetch('/api/admin/users', {
         method: 'POST',
@@ -1587,11 +1588,12 @@ export default function App() {
   );
 
   const handleResetPassword = useCallback(
-    async (userId: string): Promise<GeneratedCredential> => {
+    async (userId: string, password?: string): Promise<GeneratedCredential> => {
+      const trimmed = typeof password === 'string' ? password.trim() : '';
       const res = await fetch(`/api/admin/users/${userId}/reset-password`, {
         method: 'POST',
         headers: authHeaders(true),
-        body: JSON.stringify({}),
+        body: JSON.stringify(trimmed ? {password: trimmed} : {}),
       });
       if (res.status === 401) {
         await clearActiveSessionOnly();
