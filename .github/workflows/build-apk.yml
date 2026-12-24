@@ -1,8 +1,6 @@
 name: Build Signed Android APK
 
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -37,7 +35,8 @@ jobs:
       - name: Check capacitor.config.json app URL
         run: |
           if grep -q "REPLACE_WITH_PUBLISHED_URL" capacitor.config.json; then
-            echo "::warning::capacitor.config.json still contains REPLACE_WITH_PUBLISHED_URL. Replace it with your published Cloud Run URL before distributing the APK."
+            echo "::error::capacitor.config.json still contains REPLACE_WITH_PUBLISHED_URL. Replace it with your published app URL, then run this workflow again."
+            exit 1
           fi
 
       - name: Verify Android signing secrets
@@ -125,12 +124,15 @@ jobs:
               buildTypes {'''
           if 'signingConfigs {' not in text:
               text = text.replace('buildTypes {', signing_block, 1)
-          text = re.sub(
-              r'(release\s*\{)',
+          # Only the release block inside buildTypes gets the signing key
+          text, changed = re.subn(
+              r'(buildTypes\s*\{\s*release\s*\{)',
               r'\1\n            signingConfig signingConfigs.release',
               text,
               count=1,
           )
+          if changed != 1:
+              sys.exit('ERROR: could not add the signing key to buildTypes.release')
           with open(gradle_path, 'w', encoding='utf-8') as f:
               f.write(text)
           PY
@@ -144,6 +146,11 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease
+
+      - name: Check the APK signature
+        run: |
+          APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          "$APKSIGNER" verify --verbose android/app/build/outputs/apk/release/app-release.apk
 
       - name: Remove decoded keystore from runner
         if: always()

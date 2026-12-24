@@ -165,13 +165,28 @@ function findSheetCaseInsensitive(ss, targetName) {
   return null;
 }
 
+function hasHeaders(sheet, headers) {
+  if (sheet.getLastColumn() < headers.length) return false;
+  const firstRow = sheet.getRange(1, 1, 1, headers.length).getValues()[0];
+  return headers.every(function(h, i) {
+    return String(firstRow[i] || '').trim() === h;
+  });
+}
+
 function ensureSheet(tabName) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let sheet = findSheetCaseInsensitive(ss, tabName);
+  const headers = TAB_HEADERS[tabName];
+  // A record tab with other headings is kept under a new name and started fresh.
+  // The Users tab is maintained by hand, so it is never renamed.
+  if (sheet && tabName !== 'Users' && sheet.getLastRow() > 0 && !hasHeaders(sheet, headers)) {
+    const stamp = Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd HH.mm.ss');
+    sheet.setName(tabName + '_old ' + stamp);
+    sheet = null;
+  }
   if (!sheet) {
     sheet = ss.insertSheet(tabName);
   }
-  const headers = TAB_HEADERS[tabName];
   if (headers && sheet.getLastRow() === 0) {
     sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
     sheet.getRange(1, 1, 1, headers.length)

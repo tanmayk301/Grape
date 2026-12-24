@@ -21,10 +21,57 @@ interface TeamManagementViewProps {
     zone: string;
   }) => Promise<GeneratedCredential>;
   onResetPassword: (userId: string) => Promise<GeneratedCredential>;
-  onToggleActive: (userId: string, active: boolean) => Promise<void>;
+  onUpdateUser: (
+    userId: string,
+    changes: {active?: boolean; petrolRatePerKm?: number}
+  ) => Promise<void>;
   onDeleteUser: (userId: string) => Promise<void>;
   onClearOperationalData: () => Promise<void>;
   onShowCredentials: (creds: GeneratedCredential[], title: string) => void;
+}
+
+function PetrolRateField({
+  user,
+  disabled,
+  onSave,
+}: {
+  user: UserAccount;
+  disabled: boolean;
+  onSave: (rate: number) => void;
+}) {
+  const [value, setValue] = useState(String(user.petrolRatePerKm));
+  const rate = Number(value);
+  const changed = rate > 0 && rate !== user.petrolRatePerKm;
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (changed) onSave(rate);
+      }}
+      className="flex items-center gap-1.5"
+    >
+      <input
+        type="number"
+        min="0.01"
+        max="100"
+        step="0.01"
+        required
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+        aria-label={`Petrol rate per km for ${user.name}`}
+        className="w-20 px-2 py-1.5 min-h-[34px] font-mono border border-slate-200 rounded-lg"
+      />
+      {changed && (
+        <button
+          type="submit"
+          disabled={disabled}
+          className="px-2.5 py-1.5 min-h-[34px] rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-medium cursor-pointer disabled:opacity-50"
+        >
+          Save
+        </button>
+      )}
+    </form>
+  );
 }
 
 export function TeamManagementView({
@@ -34,7 +81,7 @@ export function TeamManagementView({
   onSyncUsersFromSheet,
   onCreateUser,
   onResetPassword,
-  onToggleActive,
+  onUpdateUser,
   onDeleteUser,
   onClearOperationalData,
   onShowCredentials,
@@ -108,11 +155,14 @@ export function TeamManagementView({
     }
   };
 
-  const handleToggle = async (user: UserAccount) => {
+  const handleUpdate = async (
+    user: UserAccount,
+    changes: Parameters<typeof onUpdateUser>[1]
+  ) => {
     setError(null);
     setBusyUserId(user.id);
     try {
-      await onToggleActive(user.id, !user.active);
+      await onUpdateUser(user.id, changes);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to update user.');
     } finally {
@@ -208,6 +258,7 @@ export function TeamManagementView({
                 <th className="py-2.5 px-3">Role</th>
                 <th className="py-2.5 px-3">Mobile / Login</th>
                 <th className="py-2.5 px-3">Zone</th>
+                <th className="py-2.5 px-3">Petrol ₹ / km</th>
                 <th className="py-2.5 px-3">Password</th>
                 <th className="py-2.5 px-3">Status</th>
                 <th className="py-2.5 px-5 text-right">Actions</th>
@@ -242,6 +293,14 @@ export function TeamManagementView({
                     </td>
                     <td className="py-3 px-3 text-slate-600">{u.zone}</td>
                     <td className="py-3 px-3">
+                      <PetrolRateField
+                        key={u.petrolRatePerKm}
+                        user={u}
+                        disabled={busy}
+                        onSave={(petrolRatePerKm) => handleUpdate(u, {petrolRatePerKm})}
+                      />
+                    </td>
+                    <td className="py-3 px-3">
                       <span
                         className={
                           u.hasPassword
@@ -269,7 +328,8 @@ export function TeamManagementView({
                           type="button"
                           disabled={busy}
                           onClick={() => handleReset(u)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[34px] rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                          hidden={u.id === 'usr-admin'}
+                          className="[&[hidden]]:hidden inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[34px] rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer disabled:opacity-50 whitespace-nowrap"
                         >
                           <KeyRound className="w-3.5 h-3.5 text-emerald-700" />
                           <span>New Password</span>
@@ -279,7 +339,7 @@ export function TeamManagementView({
                             <button
                               type="button"
                               disabled={busy}
-                              onClick={() => handleToggle(u)}
+                              onClick={() => handleUpdate(u, {active: !u.active})}
                               className="px-2.5 py-1.5 min-h-[34px] rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-600 cursor-pointer disabled:opacity-50 whitespace-nowrap"
                             >
                               {u.active ? 'Deactivate' : 'Activate'}

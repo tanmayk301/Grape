@@ -161,7 +161,6 @@ export interface ReplayResult {
   remaining: OfflineAction[];
   needsAttention: NeedsAttentionItem[];
   sessionExpired: boolean;
-  skippedConcurrent: boolean;
 }
 
 const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -322,11 +321,58 @@ export async function loadOfflineQueue(userId: string): Promise<OfflineAction[]>
   }
 }
 
-export async function saveOfflineQueue(
+interface OfflineRecords {
+  queue: OfflineAction[];
+  needsAttention: NeedsAttentionItem[];
+}
+
+/**
+ * The only way the offline queue and the Needs Attention list are changed.
+ * Reading and writing happen in one IndexedDB transaction, so two changes can
+ * never overwrite each other, not even from two open tabs.
+ */
+async function changeOfflineRecords(
   userId: string,
-  queue: OfflineAction[]
-): Promise<void> {
-  await idbPut(STORE_QUEUE, userId, queue);
+  change: (current: OfflineRecords) => OfflineRecords
+): Promise<OfflineRecords> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STORE_QUEUE, STORE_NEEDS_ATTENTION], 'readwrite');
+    const queueStore = tx.objectStore(STORE_QUEUE);
+    const attentionStore = tx.objectStore(STORE_NEEDS_ATTENTION);
+    let result: OfflineRecords;
+
+    const queueReq = queueStore.get(userId);
+    const attentionReq = attentionStore.get(userId);
+    // Requests finish in order, so the queue is already loaded here
+    attentionReq.onsuccess = () => {
+      const current: OfflineRecords = {
+        queue: Array.isArray(queueReq.result) ? queueReq.result : [],
+        needsAttention: Array.isArray(attentionReq.result) ? attentionReq.result : [],
+      };
+      result = change(current);
+      if (result.queue !== current.queue) queueStore.put(result.queue, userId);
+      if (result.needsAttention !== current.needsAttention) {
+        attentionStore.put(result.needsAttention, userId);
+      }
+    };
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = tx.onabort = () =>
+      reject(
+        tx.error || new Error('Failed saving to offline storage. Storage may be full.')
+      );
+  });
+}
+
+async function changeQueue(
+  userId: string,
+  change: (queue: OfflineAction[]) => OfflineAction[]
+): Promise<OfflineAction[]> {
+  const result = await changeOfflineRecords(userId, (current) => ({
+    ...current,
+    queue: change(current.queue),
+  }));
+  return result.queue;
 }
 
 export async function loadNeedsAttention(
@@ -340,161 +386,120 @@ export async function loadNeedsAttention(
   }
 }
 
-export async function saveNeedsAttention(
-  userId: string,
-  items: NeedsAttentionItem[]
-): Promise<void> {
-  await idbPut(STORE_NEEDS_ATTENTION, userId, items);
-}
-
-export async function enqueueOfflineAction(
+export function enqueueOfflineAction(
   userId: string,
   action: OfflineAction
 ): Promise<OfflineAction[]> {
-  const current = await loadOfflineQueue(userId);
-  // Deduplicate by exact action ID or exact record ID for creation actions
-  if (current.some((item) => item.id === action.id)) {
-    return current;
-  }
-  const next = [...current, action];
-  await saveOfflineQueue(userId, next);
-  return next;
+  return changeQueue(userId, (queue) =>
+    queue.some((item) => item.id === action.id) ? queue : [...queue, action]
+  );
 }
 
-export async function queueOfflineExpenseDeletion(
+// The action being sent right now. It must not be removed from the queue by an edit.
+let sendingActionId: string | null = null;
+
+/**
+ * Deletes a claim that may still be waiting in the queue. The delete is always
+ * queued too, because an earlier attempt to send the claim may have reached the
+ * server without its answer reaching the phone.
+ */
+export function queueOfflineExpenseDeletion(
   userId: string,
   expenseId: string,
   actionId: string,
   createdAt: string
 ): Promise<OfflineAction[]> {
-  const current = await loadOfflineQueue(userId);
-  const unsyncedCreateIdx = current.findIndex(
-    (item) => item.type === 'CREATE_EXPENSE' && item.payload.id === expenseId
-  );
-  if (unsyncedCreateIdx !== -1) {
-    const next = current.filter((_, idx) => idx !== unsyncedCreateIdx);
-    await saveOfflineQueue(userId, next);
-    return next;
-  }
-  const alreadyQueuedDelete = current.some(
-    (item) => item.type === 'DELETE_EXPENSE' && item.payload.expenseId === expenseId
-  );
-  if (alreadyQueuedDelete) {
-    return current;
-  }
-  const next: OfflineAction[] = [
-    ...current,
-    {
-      id: actionId,
-      createdAt,
-      type: 'DELETE_EXPENSE',
-      label: `Delete Expense (${expenseId})`,
-      payload: {expenseId},
-    },
-  ];
-  await saveOfflineQueue(userId, next);
-  return next;
+  return changeQueue(userId, (queue) => {
+    const kept = queue.filter(
+      (item) =>
+        item.id === sendingActionId ||
+        !(item.type === 'CREATE_EXPENSE' && item.payload.id === expenseId)
+    );
+    const alreadyQueued = kept.some(
+      (item) => item.type === 'DELETE_EXPENSE' && item.payload.expenseId === expenseId
+    );
+    if (alreadyQueued) return kept;
+    return [
+      ...kept,
+      {
+        id: actionId,
+        createdAt,
+        type: 'DELETE_EXPENSE',
+        label: `Delete Expense (${expenseId})`,
+        payload: {expenseId},
+      },
+    ];
+  });
 }
+
+type QueuedVisit = Extract<OfflineAction, {type: 'LOG_VISIT'}>;
 
 export async function updateActiveVisitInQueue(
   userId: string,
   visitId: string,
-  updates: {
-    notes?: string;
-    photoDataUrl?: string;
-    photoFileName?: string;
-    plotsInspected?: PlotVisitSnapshot[];
-    gpsLocation?: LatLng | null;
-  }
+  updates: Partial<
+    Pick<
+      QueuedVisit['payload'],
+      'notes' | 'photoDataUrl' | 'photoFileName' | 'plotsInspected' | 'gpsLocation'
+    >
+  >
 ): Promise<void> {
-  const q = await loadOfflineQueue(userId);
-  const idx = q.findIndex(
-    (item) => item.type === 'LOG_VISIT' && item.payload.id === visitId
+  await changeQueue(userId, (queue) =>
+    queue.some((item) => item.type === 'LOG_VISIT' && item.payload.id === visitId)
+      ? queue.map((item) =>
+          item.type === 'LOG_VISIT' && item.payload.id === visitId
+            ? {...item, payload: {...item.payload, ...updates}}
+            : item
+        )
+      : queue
   );
-  if (idx !== -1 && q[idx].type === 'LOG_VISIT') {
-    const updatedQ = [...q];
-    updatedQ[idx] = {
-      ...q[idx],
-      payload: {
-        ...q[idx].payload,
-        notes: updates.notes !== undefined ? updates.notes : q[idx].payload.notes,
-        photoDataUrl:
-          'photoDataUrl' in updates
-            ? updates.photoDataUrl
-            : q[idx].payload.photoDataUrl,
-        photoFileName:
-          'photoFileName' in updates
-            ? updates.photoFileName
-            : q[idx].payload.photoFileName,
-        plotsInspected:
-          updates.plotsInspected !== undefined
-            ? updates.plotsInspected
-            : q[idx].payload.plotsInspected,
-        gpsLocation:
-          updates.gpsLocation !== undefined
-            ? updates.gpsLocation
-            : q[idx].payload.gpsLocation,
-      },
-    };
-    await saveOfflineQueue(userId, updatedQ);
-  }
 }
 
-export async function mergePunchOutIntoQueue(
+/**
+ * Adds a punch out. If the punch in is still waiting and not being sent right
+ * now, both become one record; otherwise the punch out is queued behind it.
+ */
+export function mergePunchOutIntoQueue(
   userId: string,
   actionId: string,
-  payload: {
-    visitId: string;
-    checkOutTime: string;
-    gpsLocation?: LatLng | null;
-    notes?: string;
-    photoDataUrl?: string;
-    photoFileName?: string;
-    plotsInspected?: PlotVisitSnapshot[];
-  }
+  payload: Extract<OfflineAction, {type: 'PUNCH_OUT_VISIT'}>['payload']
 ): Promise<OfflineAction[]> {
-  const current = await loadOfflineQueue(userId);
-  const existingIdx = current.findIndex(
-    (item) => item.type === 'LOG_VISIT' && item.payload.id === payload.visitId
-  );
-  if (existingIdx !== -1 && current[existingIdx].type === 'LOG_VISIT') {
-    const existing = current[existingIdx];
-    const updated = [...current];
-    updated[existingIdx] = {
-      ...existing,
+  return changeQueue(userId, (queue) => {
+    const waitingPunchIn = queue.find(
+      (item): item is QueuedVisit =>
+        item.type === 'LOG_VISIT' &&
+        item.payload.id === payload.visitId &&
+        item.id !== sendingActionId
+    );
+    if (!waitingPunchIn) {
+      return [
+        ...queue,
+        {
+          id: actionId,
+          createdAt: payload.checkOutTime,
+          type: 'PUNCH_OUT_VISIT',
+          label: 'Punch Out Visit',
+          payload,
+        },
+      ];
+    }
+    const visit = waitingPunchIn.payload;
+    const merged: QueuedVisit = {
+      ...waitingPunchIn,
       payload: {
-        ...existing.payload,
+        ...visit,
         checkOutTime: payload.checkOutTime,
         status: 'Completed',
-        gpsLocation:
-          payload.gpsLocation !== undefined
-            ? payload.gpsLocation
-            : existing.payload.gpsLocation,
-        notes:
-          payload.notes !== undefined ? payload.notes : existing.payload.notes,
-        photoDataUrl:
-          payload.photoDataUrl !== undefined
-            ? payload.photoDataUrl
-            : existing.payload.photoDataUrl,
-        photoFileName:
-          payload.photoFileName !== undefined
-            ? payload.photoFileName
-            : existing.payload.photoFileName,
-        plotsInspected:
-          payload.plotsInspected && payload.plotsInspected.length > 0
-            ? payload.plotsInspected
-            : existing.payload.plotsInspected,
+        gpsLocation: payload.gpsLocation ?? visit.gpsLocation,
+        notes: payload.notes ?? visit.notes,
+        photoDataUrl: payload.photoDataUrl ?? visit.photoDataUrl,
+        photoFileName: payload.photoFileName ?? visit.photoFileName,
+        plotsInspected: payload.plotsInspected?.length
+          ? payload.plotsInspected
+          : visit.plotsInspected,
       },
     };
-    await saveOfflineQueue(userId, updated);
-    return updated;
-  }
-  return enqueueOfflineAction(userId, {
-    id: actionId,
-    createdAt: payload.checkOutTime,
-    type: 'PUNCH_OUT_VISIT',
-    label: 'Punch Out Visit',
-    payload,
+    return queue.map((item) => (item.id === merged.id ? merged : item));
   });
 }
 
@@ -511,167 +516,106 @@ async function parseErrorMessage(res: Response): Promise<string> {
   }
 }
 
+function sendAction(action: OfflineAction, authToken: string): Promise<Response> {
+  const send = (method: string, url: string, body?: unknown) =>
+    fetch(url, {
+      method,
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        ...(body !== undefined ? {'Content-Type': 'application/json'} : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  switch (action.type) {
+    case 'START_DAY':
+      return send('POST', '/api/me/shift/start', action.payload);
+    case 'END_DAY':
+      return send('POST', '/api/me/shift/end', action.payload);
+    case 'CREATE_FARMER':
+      return send('POST', '/api/me/farmers', action.payload);
+    case 'UPDATE_FARMER':
+      return send(
+        'PATCH',
+        `/api/me/farmers/${action.payload.farmerId}`,
+        action.payload.body
+      );
+    case 'LOG_VISIT':
+      return send('POST', '/api/me/visits', action.payload);
+    case 'PUNCH_OUT_VISIT': {
+      const {visitId, ...body} = action.payload;
+      return send('PATCH', `/api/me/visits/${visitId}/punch-out`, body);
+    }
+    case 'CREATE_EXPENSE':
+      return send('POST', '/api/me/expenses', action.payload);
+    case 'DELETE_EXPENSE':
+      return send('DELETE', `/api/me/expenses/${action.payload.expenseId}`);
+  }
+}
+
+// Errors that may go away by themselves: keep the record and try again later
+const TEMPORARY_STATUS_CODES = new Set([408, 425, 429]);
+
 /**
- * Replays queued offline actions one at a time under a single-run per-user mutex lock.
- * Prevents duplicate syncs when login/online/interval triggers fire close together.
+ * Sends queued actions one at a time, oldest first. Each finished action is
+ * removed by its own ID, so records added while sending are kept and sent too.
  */
 export function replayOfflineQueue(
   userId: string,
   authToken: string
 ): Promise<ReplayResult> {
-  const existingLock = activeSyncLocks.get(userId);
-  if (existingLock) {
-    return existingLock;
-  }
+  const running = activeSyncLocks.get(userId);
+  if (running) return running;
 
   const runPromise = (async (): Promise<ReplayResult> => {
-    const queue = await loadOfflineQueue(userId);
-    const currentAttention = await loadNeedsAttention(userId);
-    if (queue.length === 0) {
-      return {
-        syncedCount: 0,
-        remaining: [],
-        needsAttention: currentAttention,
-        sessionExpired: false,
-        skippedConcurrent: false,
-      };
-    }
-
-    const remaining: OfflineAction[] = [];
-    const nextAttention: NeedsAttentionItem[] = [...currentAttention];
     let syncedCount = 0;
     let sessionExpired = false;
 
-    const headers = {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${authToken}`,
-    };
+    for (;;) {
+      const [action] = await loadOfflineQueue(userId);
+      if (!action) break;
 
-    for (let i = 0; i < queue.length; i++) {
-      const item = queue[i];
+      sendingActionId = action.id;
       try {
         let res: Response;
-        switch (item.type) {
-          case 'START_DAY':
-            res = await fetch('/api/me/shift/start', {
-              method: 'POST',
-              headers,
-              body: JSON.stringify(item.payload),
-            });
-            break;
-          case 'END_DAY':
-            res = await fetch('/api/me/shift/end', {
-              method: 'POST',
-              headers,
-              body: JSON.stringify(item.payload),
-            });
-            break;
-          case 'CREATE_FARMER':
-            res = await fetch('/api/me/farmers', {
-              method: 'POST',
-              headers,
-              body: JSON.stringify(item.payload),
-            });
-            break;
-          case 'UPDATE_FARMER':
-            res = await fetch(`/api/me/farmers/${item.payload.farmerId}`, {
-              method: 'PATCH',
-              headers,
-              body: JSON.stringify(item.payload.body),
-            });
-            break;
-          case 'LOG_VISIT':
-            res = await fetch('/api/me/visits', {
-              method: 'POST',
-              headers,
-              body: JSON.stringify(item.payload),
-            });
-            break;
-          case 'PUNCH_OUT_VISIT':
-            res = await fetch(
-              `/api/me/visits/${item.payload.visitId}/punch-out`,
-              {
-                method: 'PATCH',
-                headers,
-                body: JSON.stringify({
-                  checkOutTime: item.payload.checkOutTime,
-                  gpsLocation: item.payload.gpsLocation,
-                  notes: item.payload.notes,
-                  photoDataUrl: item.payload.photoDataUrl,
-                  photoFileName: item.payload.photoFileName,
-                  plotsInspected: item.payload.plotsInspected,
-                }),
-              }
-            );
-            break;
-          case 'CREATE_EXPENSE':
-            res = await fetch('/api/me/expenses', {
-              method: 'POST',
-              headers,
-              body: JSON.stringify(item.payload),
-            });
-            break;
-          case 'DELETE_EXPENSE':
-            res = await fetch(`/api/me/expenses/${item.payload.expenseId}`, {
-              method: 'DELETE',
-              headers: {Authorization: `Bearer ${authToken}`},
-            });
-            break;
+        try {
+          res = await sendAction(action, authToken);
+        } catch {
+          break; // Network lost
         }
-
         if (res.status === 401) {
           sessionExpired = true;
-          remaining.push(...queue.slice(i));
+          break;
+        }
+        if (!res.ok && (res.status >= 500 || TEMPORARY_STATUS_CODES.has(res.status))) {
           break;
         }
 
-        if (res.ok) {
-          syncedCount += 1;
-          continue;
-        }
-
-        // Permanent validation / permission rejection — NEVER delete silently!
-        if (
-          res.status === 400 ||
-          res.status === 403 ||
-          res.status === 404 ||
-          res.status === 422
-        ) {
-          const reason = await parseErrorMessage(res);
-          const alreadyFlagged = nextAttention.some(
-            (n) => n.action.id === item.id
-          );
-          if (!alreadyFlagged) {
-            nextAttention.unshift({
-              action: item,
-              reason,
+        // Rejected for good: move it to Needs Attention, never delete it silently
+        const failure: NeedsAttentionItem | null = res.ok
+          ? null
+          : {
+              action,
+              reason: await parseErrorMessage(res),
               failedAt: new Date().toISOString(),
               statusCode: res.status,
-            });
-          }
-          continue;
-        }
-
-        // Transient server error (5xx / 503 Firestore unreachable) — stop & keep in queue
-        remaining.push(...queue.slice(i));
-        break;
-      } catch {
-        // Network lost — keep remaining items safely in IndexedDB
-        remaining.push(...queue.slice(i));
-        break;
+            };
+        await changeOfflineRecords(userId, ({queue, needsAttention}) => ({
+          queue: queue.filter((item) => item.id !== action.id),
+          needsAttention: failure
+            ? [failure, ...needsAttention.filter((n) => n.action.id !== action.id)]
+            : needsAttention,
+        }));
+        if (res.ok) syncedCount += 1;
+      } finally {
+        sendingActionId = null;
       }
     }
 
-    await saveOfflineQueue(userId, remaining);
-    await saveNeedsAttention(userId, nextAttention);
-
-    return {
-      syncedCount,
-      remaining,
-      needsAttention: nextAttention,
-      sessionExpired,
-      skippedConcurrent: false,
-    };
+    const [remaining, needsAttention] = await Promise.all([
+      loadOfflineQueue(userId),
+      loadNeedsAttention(userId),
+    ]);
+    return {syncedCount, remaining, needsAttention, sessionExpired};
   })().finally(() => {
     activeSyncLocks.delete(userId);
   });
@@ -680,30 +624,116 @@ export function replayOfflineQueue(
   return runPromise;
 }
 
-export async function retryNeedsAttentionItem(
+export function retryNeedsAttentionItem(
   userId: string,
   actionId: string,
   updatedAction?: OfflineAction
-): Promise<{queue: OfflineAction[]; needsAttention: NeedsAttentionItem[]}> {
-  const attention = await loadNeedsAttention(userId);
-  const target = attention.find((n) => n.action.id === actionId);
-  if (!target) {
-    return {queue: await loadOfflineQueue(userId), needsAttention: attention};
-  }
-  const nextAttention = attention.filter((n) => n.action.id !== actionId);
-  const queue = await loadOfflineQueue(userId);
-  const nextQueue = [...queue, updatedAction || target.action];
-  await saveNeedsAttention(userId, nextAttention);
-  await saveOfflineQueue(userId, nextQueue);
-  return {queue: nextQueue, needsAttention: nextAttention};
+): Promise<OfflineRecords> {
+  return changeOfflineRecords(userId, (current) => {
+    const target = current.needsAttention.find((n) => n.action.id === actionId);
+    if (!target) return current;
+    return {
+      queue: [...current.queue, updatedAction || target.action],
+      needsAttention: current.needsAttention.filter((n) => n.action.id !== actionId),
+    };
+  });
 }
 
 export async function dismissNeedsAttentionItem(
   userId: string,
   actionId: string
 ): Promise<NeedsAttentionItem[]> {
-  const attention = await loadNeedsAttention(userId);
-  const nextAttention = attention.filter((n) => n.action.id !== actionId);
-  await saveNeedsAttention(userId, nextAttention);
-  return nextAttention;
+  const result = await changeOfflineRecords(userId, (current) => ({
+    ...current,
+    needsAttention: current.needsAttention.filter((n) => n.action.id !== actionId),
+  }));
+  return result.needsAttention;
+}
+
+function replaceOrAdd<T extends {id: string}>(list: T[], record?: T): T[] {
+  if (!record) return list;
+  return list.some((item) => item.id === record.id)
+    ? list.map((item) => (item.id === record.id ? record : item))
+    : [record, ...list];
+}
+
+/**
+ * Puts unsent work back on top of fresh server data, so records waiting to sync
+ * and notes typed during a visit do not disappear from the screen on a refresh.
+ */
+export function keepUnsentWork(
+  fresh: UserFieldWorkspace,
+  local: UserFieldWorkspace | null,
+  queue: OfflineAction[]
+): UserFieldWorkspace {
+  if (!local || local.currentUser.id !== fresh.currentUser.id) return fresh;
+  const next = {...fresh};
+
+  const openVisit = local.visits.find(
+    (v) => v.userId === fresh.currentUser.id && v.status === 'In Progress'
+  );
+  if (openVisit) {
+    next.visits = next.visits.map((v) =>
+      v.id === openVisit.id && v.status === 'In Progress'
+        ? {
+            ...v,
+            notes: openVisit.notes,
+            photoDataUrl: openVisit.photoDataUrl,
+            photoFileName: openVisit.photoFileName,
+            plotsInspected: openVisit.plotsInspected,
+            gpsLocation: openVisit.gpsLocation,
+          }
+        : v
+    );
+  }
+
+  for (const action of queue) {
+    switch (action.type) {
+      case 'START_DAY':
+      case 'END_DAY': {
+        const id =
+          action.type === 'START_DAY' ? action.payload.id : action.payload.shiftId;
+        next.shifts = replaceOrAdd(
+          next.shifts,
+          local.shifts.find((s) => s.id === id)
+        );
+        break;
+      }
+      case 'CREATE_FARMER':
+      case 'UPDATE_FARMER': {
+        const id =
+          action.type === 'CREATE_FARMER' ? action.payload.id : action.payload.farmerId;
+        next.farmers = replaceOrAdd(
+          next.farmers,
+          local.farmers.find((f) => f.id === id)
+        );
+        break;
+      }
+      case 'LOG_VISIT':
+      case 'PUNCH_OUT_VISIT': {
+        const id =
+          action.type === 'LOG_VISIT' ? action.payload.id : action.payload.visitId;
+        next.visits = replaceOrAdd(
+          next.visits,
+          local.visits.find((v) => v.id === id)
+        );
+        break;
+      }
+      case 'CREATE_EXPENSE':
+        next.expenses = replaceOrAdd(
+          next.expenses,
+          local.expenses.find((e) => e.id === action.payload.id)
+        );
+        break;
+      case 'DELETE_EXPENSE':
+        next.expenses = next.expenses.filter((e) => e.id !== action.payload.expenseId);
+        break;
+    }
+  }
+
+  const onShift = next.shifts.some(
+    (s) => s.status === 'Active' && s.userId === fresh.currentUser.id
+  );
+  next.profile = {...next.profile, status: onShift ? 'In Field' : 'Off Duty'};
+  return next;
 }

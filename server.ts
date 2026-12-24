@@ -1,7 +1,6 @@
 import express, {type NextFunction, type Request, type Response} from 'express';
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import dotenv from 'dotenv';
@@ -18,6 +17,7 @@ import type {
   GeneratedCredential,
   LatLng,
   OdometerAdjustment,
+  OlderRecords,
   RouteBreadcrumb,
   SheetWebhookConfig,
   UserAccount,
@@ -61,13 +61,23 @@ const MAX_PHOTO_DATA_URL_LENGTH = 850_000; // Keep every Firestore photo doc < 1
 const HIGH_ODOMETER_DISTANCE_KM = 300;
 const INDIA_TZ = 'Asia/Kolkata';
 
-const LEGACY_JSON_FILE = path.join(__dirname, 'data', 'vitiforce-user-db.json');
+// The app opens with this many recent days; older records load on request.
+const RECENT_DAYS = 40;
+const OLDER_PAGE_DAYS = 60;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const SHEET_BATCH_RECORDS = 40;
+const SHEET_BATCH_PHOTOS = 8;
+const SHEET_SYNC_TIMEOUT_MS = 90_000;
+const SHEET_RETRY_MIN_MS = 60_000;
+const SHEET_RETRY_MAX_MS = 60 * 60_000;
+
+const MAIN_ADMIN_ID = 'usr-admin';
 const STRICT_APPS_SCRIPT_URL_RE =
   /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/;
 
 let lastUsersFetchAttemptMs = 0;
-let migrationPromise: Promise<void> | null = null;
-let sheetSyncRunning = false;
+let prepareDatabasePromise: Promise<void> | null = null;
 
 // ---------------------------------------------------------------------------
 // Firebase Admin SDK (server-only Firestore access; rules deny all clients)
@@ -120,7 +130,8 @@ const COL = {
 };
 
 const WEBHOOK_SETTINGS_DOC_ID = 'sheetWebhookConfig';
-const MIGRATION_SENTINEL_DOC_ID = 'json_migration_v1';
+const RECORD_FIELDS_SENTINEL_DOC_ID = 'record_fields_v1';
+const FARMERS_REVISION_DOC_ID = 'farmersRevision';
 
 // ---------------------------------------------------------------------------
 // Internal Types
@@ -358,9 +369,14 @@ function generateTemporaryPassword(length = 10): string {
   return result;
 }
 
+// Only the main Admin signs in with ADMIN_PASSWORD. Other Admins use their own password.
+function isMainAdmin(user?: StoredUser | null): boolean {
+  return user?.id === MAIN_ADMIN_ID;
+}
+
 function sanitizeUser(user: StoredUser): UserAccount {
   const isEnvAdmin =
-    user.role === 'Admin' && user.id === 'usr-admin' && Boolean(ENV_ADMIN_PASSWORD);
+    isMainAdmin(user) && Boolean(ENV_ADMIN_PASSWORD);
   return {
     id: user.id,
     name: user.name,
@@ -471,15 +487,17 @@ function validatePhotoDataUrl(raw?: unknown): string | null {
   return trimmed;
 }
 
-async function savePhotoDocument(params: {
+interface PhotoParams {
   photoId: string;
   ownerUserId: string;
   recordType: StoredPhotoDoc['recordType'];
   recordId: string;
   dataUrl: string;
   fileName?: string;
-}): Promise<string> {
-  const doc: StoredPhotoDoc = {
+}
+
+function makePhotoDocument(params: PhotoParams): StoredPhotoDoc {
+  return {
     id: params.photoId,
     ownerUserId: params.ownerUserId,
     recordType: params.recordType,
@@ -488,22 +506,56 @@ async function savePhotoDocument(params: {
     dataUrl: params.dataUrl,
     createdAt: new Date().toISOString(),
   };
-  await COL.photos().doc(params.photoId).set(doc);
+}
+
+async function savePhotoDocument(params: PhotoParams): Promise<string> {
+  await COL.photos().doc(params.photoId).set(makePhotoDocument(params));
   return params.photoId;
 }
 
+/**
+ * Server-only fields kept on operational records:
+ * - ownerTime:    "<userId>|<ISO time>", lets one staff member's recent records be
+ *                 read with a single-field range query (no composite index needed)
+ * - openSince:    record time while it is still open (active shift, visit in
+ *                 progress, undecided claim), otherwise null
+ * - sheetPending: true until the Google Sheet has confirmed this version
+ * - farmerRev:    revision number used by the farmer cache
+ */
+interface InternalRecordFields {
+  ownerTime?: string;
+  openSince?: string | null;
+  sheetPending?: boolean;
+  farmerRev?: number;
+}
+
+function stripInternalFields<T extends object>(record: T): T {
+  const {
+    ownerTime: _ownerTime,
+    openSince: _openSince,
+    sheetPending: _sheetPending,
+    farmerRev: _farmerRev,
+    ...rest
+  } = record as T & InternalRecordFields;
+  return rest as unknown as T;
+}
+
+function makeOwnerTime(userId: string | undefined, isoTime: string): string {
+  return `${userId || 'unknown'}|${isoTime}`;
+}
+
 function stripShiftForClient(s: DayShiftRecord): DayShiftRecord {
-  const {startPhotoDataUrl: _a, endPhotoDataUrl: _b, ...rest} = s;
+  const {startPhotoDataUrl: _a, endPhotoDataUrl: _b, ...rest} = stripInternalFields(s);
   return rest;
 }
 
 function stripVisitForClient(v: FarmerVisit): FarmerVisit {
-  const {photoDataUrl: _a, ...rest} = v;
+  const {photoDataUrl: _a, ...rest} = stripInternalFields(v);
   return rest;
 }
 
 function stripExpenseForClient(e: FieldExpense): FieldExpense {
-  const {billPhotoDataUrl: _a, ...rest} = e;
+  const {billPhotoDataUrl: _a, ...rest} = stripInternalFields(e);
   return rest;
 }
 
@@ -515,10 +567,12 @@ function findUserByIdentifier(
   const digits = normalizeDigits(rawIdentifier);
   const last10 = digits.length >= 10 ? digits.slice(-10) : '';
 
+  // "admin" always means the main Admin account, never another Admin
+  if (norm === 'admin') return users.find((u) => u.id === MAIN_ADMIN_ID);
+
   return users.find((u) => {
     if (u.email && normalizeLoginIdentifier(u.email) === norm) return true;
     if (u.mobile && normalizeLoginIdentifier(u.mobile) === norm) return true;
-    if (u.role === 'Admin' && norm === 'admin') return true;
     if (last10 && u.mobile) {
       const userDigits = normalizeDigits(u.mobile);
       const userLast10 = userDigits.length >= 10 ? userDigits.slice(-10) : '';
@@ -529,7 +583,7 @@ function findUserByIdentifier(
 }
 
 // ---------------------------------------------------------------------------
-// One-time idempotent migration from legacy data/vitiforce-user-db.json
+// One-time database preparation: adds the server-only fields to older records
 // ---------------------------------------------------------------------------
 async function createIfNotExists(
   ref: FirebaseFirestore.DocumentReference,
@@ -542,229 +596,89 @@ async function createIfNotExists(
   }
 }
 
-async function migrateLegacyJsonOnce(): Promise<void> {
-  if (migrationPromise) return migrationPromise;
-  migrationPromise = (async () => {
-    const sentinelRef = COL.settings().doc(MIGRATION_SENTINEL_DOC_ID);
-    const sentinelSnap = await sentinelRef.get();
-    if (sentinelSnap.exists) return;
+async function updateIfExists(
+  ref: FirebaseFirestore.DocumentReference,
+  data: Record<string, unknown>
+): Promise<void> {
+  try {
+    await ref.update(data);
+  } catch (err) {
+    if ((err as {code?: unknown})?.code !== 5) throw err; // NOT_FOUND
+  }
+}
 
-    let legacyRaw: string | null = null;
-    try {
-      legacyRaw = await fs.readFile(LEGACY_JSON_FILE, 'utf-8');
-    } catch {
-      // No legacy file present — mark complete
-      await createIfNotExists(sentinelRef, {
-        key: MIGRATION_SENTINEL_DOC_ID,
-        migratedAt: new Date().toISOString(),
-        sourceFound: false,
+/** Runs many small merges in Firestore batches. */
+async function mergeInBatches(
+  updates: {ref: FirebaseFirestore.DocumentReference; data: Record<string, unknown>}[]
+): Promise<void> {
+  for (let i = 0; i < updates.length; i += 400) {
+    const batch = db.batch();
+    for (const u of updates.slice(i, i + 400)) batch.set(u.ref, u.data, {merge: true});
+    await batch.commit();
+  }
+}
+
+function prepareDatabaseOnce(): Promise<void> {
+  if (prepareDatabasePromise) return prepareDatabasePromise;
+  prepareDatabasePromise = (async () => {
+    const sentinelRef = COL.settings().doc(RECORD_FIELDS_SENTINEL_DOC_ID);
+    if ((await sentinelRef.get()).exists) return;
+
+    const [shifts, visits, expenses, routePoints, farmers] = await Promise.all([
+      COL.shifts().get(),
+      COL.visits().get(),
+      COL.expenses().get(),
+      COL.routePoints().get(),
+      COL.farmers().get(),
+    ]);
+    const updates: Parameters<typeof mergeInBatches>[0] = [];
+    const addFields = (
+      doc: FirebaseFirestore.QueryDocumentSnapshot,
+      time: string,
+      isOpen: boolean
+    ) => {
+      if (doc.get('ownerTime')) return;
+      updates.push({
+        ref: doc.ref,
+        data: {
+          ownerTime: makeOwnerTime(doc.get('userId'), time),
+          openSince: isOpen ? time : null,
+          sheetPending: true,
+        },
       });
-      return;
-    }
-
-    const parsed = JSON.parse(legacyRaw) as {
-      users?: StoredUser[];
-      shifts?: DayShiftRecord[];
-      farmers?: Farmer[];
-      visits?: FarmerVisit[];
-      expenses?: FieldExpense[];
-      routeTrail?: RouteBreadcrumb[];
-      sheetWebhookConfig?: Partial<SheetWebhookConfig>;
     };
-
-    const nowIso = new Date().toISOString();
-
-    for (const u of parsed.users || []) {
-      if (!u.id) continue;
-      await createIfNotExists(COL.users().doc(u.id), {
-        id: u.id,
-        name: u.name || 'Staff Member',
-        mobile: u.mobile || '',
-        email: u.email,
-        role: u.role === 'Admin' ? 'Admin' : 'Field Executive',
-        zone: u.zone || 'All Zones',
-        petrolRatePerKm: Number(u.petrolRatePerKm) || 4.5,
-        active: u.active !== false,
-        hasPassword: Boolean(u.passwordHash && u.passwordSalt),
-        passwordHash: u.passwordHash,
-        passwordSalt: u.passwordSalt,
-        tokenVersion: 1,
-        source: u.source || 'local',
-        createdAt: u.createdAt || getIstDateString(nowIso),
-      });
-    }
-
-    for (const s of parsed.shifts || []) {
-      if (!s.id) continue;
-      let startPhotoId: string | undefined;
-      let endPhotoId: string | undefined;
-      if (s.startPhotoDataUrl) {
-        try {
-          const valid = validatePhotoDataUrl(s.startPhotoDataUrl);
-          if (valid) {
-            startPhotoId = `pht-shift-start-${s.id}`;
-            await createIfNotExists(COL.photos().doc(startPhotoId), {
-              id: startPhotoId,
-              ownerUserId: s.userId || 'usr-admin',
-              recordType: 'shift_start',
-              recordId: s.id,
-              dataUrl: valid,
-              createdAt: s.startTime || nowIso,
-            });
-          }
-        } catch {
-          // Skip invalid photo data during migration
-        }
+    shifts.docs.forEach((d) =>
+      addFields(d, d.get('startTime') || '', d.get('status') === 'Active')
+    );
+    visits.docs.forEach((d) =>
+      addFields(d, d.get('checkInTime') || '', d.get('status') === 'In Progress')
+    );
+    expenses.docs.forEach((d) =>
+      addFields(d, d.get('createdAt') || '', d.get('status') === 'Submitted')
+    );
+    routePoints.docs.forEach((d) => {
+      if (d.get('sheetPending') === undefined) {
+        updates.push({ref: d.ref, data: {sheetPending: true}});
       }
-      if (s.endPhotoDataUrl) {
-        try {
-          const valid = validatePhotoDataUrl(s.endPhotoDataUrl);
-          if (valid) {
-            endPhotoId = `pht-shift-end-${s.id}`;
-            await createIfNotExists(COL.photos().doc(endPhotoId), {
-              id: endPhotoId,
-              ownerUserId: s.userId || 'usr-admin',
-              recordType: 'shift_end',
-              recordId: s.id,
-              dataUrl: valid,
-              createdAt: s.endTime || nowIso,
-            });
-          }
-        } catch {
-          // Skip invalid photo data during migration
-        }
-      }
-      const {startPhotoDataUrl: _a, endPhotoDataUrl: _b, ...rest} = s;
-      await createIfNotExists(COL.shifts().doc(s.id), {
-        ...rest,
-        startPhotoId,
-        endPhotoId,
-        date: normalizeIsoDateOnly(s.date, s.startTime),
-        syncedAt: nowIso,
-      });
-    }
-
-    for (const f of parsed.farmers || []) {
-      if (!f.id) continue;
-      await createIfNotExists(COL.farmers().doc(f.id), {
-        ...f,
-        gpsLocation: normalizeGps(f.gpsLocation),
-        syncedAt: nowIso,
-      });
-    }
-
-    for (const v of parsed.visits || []) {
-      if (!v.id) continue;
-      let photoId: string | undefined;
-      if (v.photoDataUrl) {
-        try {
-          const valid = validatePhotoDataUrl(v.photoDataUrl);
-          if (valid) {
-            photoId = `pht-visit-${v.id}`;
-            await createIfNotExists(COL.photos().doc(photoId), {
-              id: photoId,
-              ownerUserId: v.userId || 'usr-admin',
-              recordType: 'visit',
-              recordId: v.id,
-              fileName: v.photoFileName,
-              dataUrl: valid,
-              createdAt: v.checkOutTime || v.checkInTime || nowIso,
-            });
-          }
-        } catch {
-          // Skip invalid photo
-        }
-      }
-      const {photoDataUrl: _a, ...rest} = v;
-      await createIfNotExists(COL.visits().doc(v.id), {
-        ...rest,
-        photoId,
-        gpsLocation: normalizeGps(v.gpsLocation),
-        syncedAt: nowIso,
-      });
-    }
-
-    for (const e of parsed.expenses || []) {
-      if (!e.id) continue;
-      let billPhotoId: string | undefined;
-      if (e.billPhotoDataUrl) {
-        try {
-          const valid = validatePhotoDataUrl(e.billPhotoDataUrl);
-          if (valid) {
-            billPhotoId = `pht-expense-${e.id}`;
-            await createIfNotExists(COL.photos().doc(billPhotoId), {
-              id: billPhotoId,
-              ownerUserId: e.userId || 'usr-admin',
-              recordType: 'expense',
-              recordId: e.id,
-              fileName: e.billFileName,
-              dataUrl: valid,
-              createdAt: e.createdAt || nowIso,
-            });
-          }
-        } catch {
-          // Skip invalid photo
-        }
-      }
-      const {billPhotoDataUrl: _a, ...rest} = e;
-      await createIfNotExists(COL.expenses().doc(e.id), {
-        ...rest,
-        billPhotoId,
-        syncedAt: nowIso,
-      });
-    }
-
-    const trail = parsed.routeTrail || [];
-    for (let i = 0; i < trail.length; i++) {
-      const pt = trail[i];
-      const gps = normalizeGps(pt);
-      if (!gps) continue;
-      const pointId = `rpt-mig-${i}-${crypto
-        .createHash('sha1')
-        .update(`${pt.timestamp}:${gps.lat}:${gps.lng}:${pt.label || ''}`)
-        .digest('hex')
-        .slice(0, 10)}`;
-      await createIfNotExists(COL.routePoints().doc(pointId), {
-        id: pointId,
-        userId: 'usr-admin',
-        officerName: 'Migrated',
-        lat: gps.lat,
-        lng: gps.lng,
-        accuracy: gps.accuracy,
-        timestamp: pt.timestamp || nowIso,
-        label: pt.label || 'Checkpoint',
-      });
-    }
-
-    // Clear invalid saved Apps Script URLs during migration (F7)
-    const rawSavedUrl = String(parsed.sheetWebhookConfig?.appsScriptUrl || '').trim();
-    const validSavedUrl = isAllowedAppsScriptUrl(rawSavedUrl) ? rawSavedUrl : '';
-    const envUrl = String(process.env.GOOGLE_APPS_SCRIPT_URL || '').trim();
-    const finalUrl = validSavedUrl || (isAllowedAppsScriptUrl(envUrl) ? envUrl : '');
-
-    await createIfNotExists(COL.settings().doc(WEBHOOK_SETTINGS_DOC_ID), {
-      key: WEBHOOK_SETTINGS_DOC_ID,
-      appsScriptUrl: finalUrl,
-      lastAutoSyncAt: null,
-      lastSyncStatus: 'Idle',
-      pendingSheetRetry: false,
-      lastUsersSyncAt: null,
-      lastUsersSyncStatus: 'Idle',
-      usersSyncCount: 0,
     });
-
-    await sentinelRef.set({
-      key: MIGRATION_SENTINEL_DOC_ID,
-      migratedAt: nowIso,
-      sourceFound: true,
-      migratedUsers: (parsed.users || []).length,
-    });
+    const missingRev = farmers.docs.filter((d) => !d.get('farmerRev'));
+    const firstRev = Date.now();
+    missingRev.forEach((d, idx) =>
+      updates.push({ref: d.ref, data: {farmerRev: firstRev + idx, sheetPending: true}})
+    );
+    if (missingRev.length > 0) {
+      updates.push({
+        ref: COL.settings().doc(FARMERS_REVISION_DOC_ID),
+        data: {rev: firstRev + missingRev.length},
+      });
+    }
+    await mergeInBatches(updates);
+    await sentinelRef.set({preparedAt: new Date().toISOString(), updated: updates.length});
   })().catch((err) => {
-    migrationPromise = null;
+    prepareDatabasePromise = null;
     throw err;
   });
-
-  return migrationPromise;
+  return prepareDatabasePromise;
 }
 
 // ---------------------------------------------------------------------------
@@ -847,64 +761,218 @@ async function saveRoutePoint(params: {
     timestamp: params.timestamp,
     label: params.label,
   };
-  await createIfNotExists(COL.routePoints().doc(point.id), point as unknown as Record<string, unknown>);
+  await createIfNotExists(COL.routePoints().doc(point.id), {
+    ...point,
+    sheetPending: true,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Farmers: every phone needs the full list, so it is kept in memory and only
+// changed farmers are read. A revision counter keeps several servers in step.
+// ---------------------------------------------------------------------------
+type StoredFarmer = Farmer & InternalRecordFields;
+
+const farmerCache: {rev: number; epoch: string; byId: Map<string, StoredFarmer>} = {
+  rev: -1,
+  epoch: '',
+  byId: new Map(),
+};
+
+async function listFarmers(): Promise<Farmer[]> {
+  const counter = await COL.settings().doc(FARMERS_REVISION_DOC_ID).get();
+  const latestRev = Number(counter.get('rev')) || 0;
+  const epoch = String(counter.get('epoch') || '');
+
+  if (farmerCache.epoch !== epoch) {
+    farmerCache.epoch = epoch;
+    farmerCache.rev = -1;
+    farmerCache.byId = new Map();
+  }
+  if (latestRev > farmerCache.rev) {
+    const target = farmerCache.byId;
+    const snap = await COL.farmers().where('farmerRev', '>', farmerCache.rev).get();
+    let highest = latestRev;
+    for (const d of snap.docs) {
+      const farmer = d.data() as StoredFarmer;
+      const rev = farmer.farmerRev || 0;
+      if (rev >= (target.get(d.id)?.farmerRev || 0)) target.set(d.id, farmer);
+      highest = Math.max(highest, rev);
+    }
+    // Ignore the result if the cache was reset while this query was running
+    if (farmerCache.byId === target) {
+      farmerCache.rev = Math.max(farmerCache.rev, highest);
+    }
+  }
+  return [...farmerCache.byId.values()]
+    .map(stripInternalFields)
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+}
+
+/**
+ * Creates or changes one farmer in a transaction and moves the revision counter.
+ * `change` receives the stored farmer (or null) and returns the new version, or
+ * null to leave it as it is.
+ */
+async function writeFarmer(
+  farmerId: string,
+  change: (current: Farmer | null) => Farmer | null
+): Promise<Farmer | null> {
+  const farmerRef = COL.farmers().doc(farmerId);
+  const counterRef = COL.settings().doc(FARMERS_REVISION_DOC_ID);
+  return db.runTransaction(async (tx) => {
+    const [counterSnap, farmerSnap] = await tx.getAll(counterRef, farmerRef);
+    const current = farmerSnap.exists
+      ? stripInternalFields(farmerSnap.data() as StoredFarmer)
+      : null;
+    const next = change(current);
+    if (!next) return current;
+    const rev = (Number(counterSnap.get('rev')) || 0) + 1;
+    tx.set(farmerRef, {...next, farmerRev: rev, sheetPending: true});
+    tx.set(counterRef, {rev}, {merge: true});
+    return next;
+  });
+}
+
+/** Copies what was seen during a visit onto the farmer's plots. */
+function applyInspectionToFarmer(
+  farmerId: string,
+  inspected: FarmerVisit['plotsInspected']
+): Promise<Farmer | null> {
+  return writeFarmer(farmerId, (farmer) => {
+    if (!farmer) return null;
+    for (const seen of inspected) {
+      const plot = farmer.plots.find((p) => p.id === seen.plotId);
+      if (!plot) continue;
+      plot.dateOfPruning = seen.dateOfPruning || plot.dateOfPruning;
+      if (seen.maturityDays) plot.maturityDays = seen.maturityDays;
+      plot.dateOfHarvest = seen.dateOfHarvest || plot.dateOfHarvest;
+      if (seen.stage) plot.stage = seen.stage;
+      if (seen.expectedHarvestYieldMt > 0) {
+        plot.expectedHarvestYieldMt = seen.expectedHarvestYieldMt;
+      }
+      if (seen.brixLevel > 0) plot.brixLevel = seen.brixLevel;
+      plot.exportGrade = seen.exportGrade;
+    }
+    return farmer;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Workspace: recent records only, plus anything older that is still open
+// ---------------------------------------------------------------------------
+interface TimedCollection {
+  col: FirebaseFirestore.CollectionReference;
+  timeField: 'startTime' | 'checkInTime' | 'createdAt';
+}
+
+function timedCollections(): [TimedCollection, TimedCollection, TimedCollection] {
+  return [
+    {col: COL.shifts(), timeField: 'startTime'},
+    {col: COL.visits(), timeField: 'checkInTime'},
+    {col: COL.expenses(), timeField: 'createdAt'},
+  ];
+}
+
+/** Records with from <= time < to. Staff queries only ever match their own records. */
+function recordsBetween(
+  {col, timeField}: TimedCollection,
+  user: StoredUser,
+  from: string,
+  to?: string
+): FirebaseFirestore.Query {
+  if (user.role === 'Admin') {
+    const q = col.where(timeField, '>=', from);
+    return to ? q.where(timeField, '<', to) : q;
+  }
+  return col
+    .where('ownerTime', '>=', makeOwnerTime(user.id, from))
+    .where('ownerTime', '<', makeOwnerTime(user.id, to || '~'));
+}
+
+/** Time of the newest record before `before`, or null when there is none. */
+async function findNewestRecordTime(
+  user: StoredUser,
+  before: string
+): Promise<string | null> {
+  const times = await Promise.all(
+    timedCollections().map(async (c) => {
+      const orderField = user.role === 'Admin' ? c.timeField : 'ownerTime';
+      const snap = await recordsBetween(c, user, '', before)
+        .orderBy(orderField, 'desc')
+        .limit(1)
+        .get();
+      return snap.empty ? '' : String(snap.docs[0].get(c.timeField) || '');
+    })
+  );
+  return times.sort().pop() || null;
+}
+
+function toShifts(docs: FirebaseFirestore.QueryDocumentSnapshot[]): DayShiftRecord[] {
+  return docs
+    .map((d) => stripShiftForClient(d.data() as DayShiftRecord))
+    .sort((a, b) => (b.startTime || '').localeCompare(a.startTime || ''));
+}
+
+function toVisits(docs: FirebaseFirestore.QueryDocumentSnapshot[]): FarmerVisit[] {
+  return docs
+    .map((d) => stripVisitForClient(d.data() as FarmerVisit))
+    .sort((a, b) => (b.checkInTime || '').localeCompare(a.checkInTime || ''));
+}
+
+function toExpenses(docs: FirebaseFirestore.QueryDocumentSnapshot[]): FieldExpense[] {
+  return docs
+    .map((d) => stripExpenseForClient(d.data() as FieldExpense))
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+}
+
+function buildProfile(user: StoredUser, onShift: boolean): FieldOfficerProfile {
+  return {
+    id: user.id,
+    name: user.name,
+    role: user.role,
+    mobile: user.mobile,
+    zone: user.zone,
+    status: onShift ? 'In Field' : 'Off Duty',
+    petrolRatePerKm: Number(user.petrolRatePerKm) || 4.5,
+    currentLocation: null,
+    routeTrail: [],
+  };
 }
 
 async function buildWorkspaceResponse(user: StoredUser): Promise<UserFieldWorkspace> {
   const isAdmin = user.role === 'Admin';
+  const loadedSince = new Date(Date.now() - RECENT_DAYS * DAY_MS).toISOString();
 
-  const [
-    shiftsSnap,
-    farmersSnap,
-    visitsSnap,
-    expensesSnap,
-    routeSnap,
-    usersList,
-    webhookCfg,
-  ] = await Promise.all([
-    isAdmin
-      ? COL.shifts().get()
-      : COL.shifts().where('userId', '==', user.id).get(),
-    COL.farmers().get(),
-    isAdmin
-      ? COL.visits().get()
-      : COL.visits().where('userId', '==', user.id).get(),
-    isAdmin
-      ? COL.expenses().get()
-      : COL.expenses().where('userId', '==', user.id).get(),
-    isAdmin
-      ? COL.routePoints().get()
-      : COL.routePoints().where('userId', '==', user.id).get(),
-    isAdmin ? listAllUsers() : Promise.resolve([] as StoredUser[]),
-    isAdmin ? getWebhookConfig() : Promise.resolve(undefined),
-  ]);
+  const loadRecords = async (c: TimedCollection) => {
+    const [recent, olderOpen] = await Promise.all([
+      recordsBetween(c, user, loadedSince).get(),
+      c.col.where('openSince', '<', loadedSince).get(),
+    ]);
+    return [
+      ...recent.docs,
+      ...olderOpen.docs.filter((d) => isAdmin || d.get('userId') === user.id),
+    ];
+  };
+  const [shiftCol, visitCol, expenseCol] = timedCollections();
 
-  const allShifts = shiftsSnap.docs
-    .map((d) => stripShiftForClient(d.data() as DayShiftRecord))
-    .sort((a, b) => (b.startTime || '').localeCompare(a.startTime || ''));
+  const [shiftDocs, visitDocs, expenseDocs, farmers, newestOlder, usersList, webhookCfg] =
+    await Promise.all([
+      loadRecords(shiftCol),
+      loadRecords(visitCol),
+      loadRecords(expenseCol),
+      listFarmers(),
+      findNewestRecordTime(user, loadedSince),
+      isAdmin ? listAllUsers() : Promise.resolve([] as StoredUser[]),
+      isAdmin ? getWebhookConfig() : Promise.resolve(undefined),
+    ]);
 
-  const farmers = farmersSnap.docs
-    .map((d) => d.data() as Farmer)
-    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-
-  const visits = visitsSnap.docs
-    .map((d) => stripVisitForClient(d.data() as FarmerVisit))
-    .sort((a, b) => (b.checkInTime || '').localeCompare(a.checkInTime || ''));
-
-  const expenses = expensesSnap.docs
-    .map((d) => stripExpenseForClient(d.data() as FieldExpense))
-    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-
-  const routeTrail = routeSnap.docs
-    .map((d) => d.data() as RouteBreadcrumb)
-    .sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''));
+  const shifts = toShifts(shiftDocs);
 
   // Admin Home odometer shows only Admin's own active shift; list others separately (E1)
-  const ownActiveShift = allShifts.find(
-    (s) => s.status === 'Active' && s.userId === user.id
-  );
+  const onShift = shifts.some((s) => s.status === 'Active' && s.userId === user.id);
   const otherActiveShifts: ActiveStaffShiftSummary[] | undefined = isAdmin
-    ? allShifts
+    ? shifts
         .filter((s) => s.status === 'Active' && s.userId !== user.id)
         .map((s) => ({
           id: s.id,
@@ -916,40 +984,40 @@ async function buildWorkspaceResponse(user: StoredUser): Promise<UserFieldWorksp
         }))
     : undefined;
 
-  const ownLatestPoint = [...routeTrail]
-    .reverse()
-    .find((pt) => pt.userId === user.id);
-
-  const profile: FieldOfficerProfile = {
-    id: user.id,
-    name: user.name,
-    role: user.role,
-    mobile: user.mobile,
-    zone: user.zone,
-    status: ownActiveShift ? 'In Field' : 'Off Duty',
-    petrolRatePerKm: Number(user.petrolRatePerKm) || 4.5,
-    currentLocation: ownLatestPoint
-      ? {
-          lat: ownLatestPoint.lat,
-          lng: ownLatestPoint.lng,
-          accuracy: ownLatestPoint.accuracy,
-          updatedAt: ownLatestPoint.timestamp,
-          speedKmh: 0,
-        }
-      : null,
-    routeTrail,
-  };
-
   return {
     currentUser: sanitizeUser(user),
-    profile,
-    shifts: allShifts,
+    profile: buildProfile(user, onShift),
+    shifts,
     otherActiveShifts,
     farmers,
-    visits,
-    expenses,
+    visits: toVisits(visitDocs),
+    expenses: toExpenses(expenseDocs),
+    loadedSince,
+    hasOlder: newestOlder !== null,
     users: isAdmin ? usersList.map(sanitizeUser) : undefined,
     sheetWebhookConfig: isAdmin ? webhookCfg : undefined,
+  };
+}
+
+/** One step further back in time, skipping over periods without records. */
+async function loadOlderRecords(user: StoredUser, before: string): Promise<OlderRecords> {
+  const newest = await findNewestRecordTime(user, before);
+  if (!newest) {
+    return {shifts: [], visits: [], expenses: [], loadedSince: before, hasOlder: false};
+  }
+  const newestMs = new Date(newest).getTime();
+  const from = Number.isNaN(newestMs)
+    ? ''
+    : new Date(newestMs - OLDER_PAGE_DAYS * DAY_MS).toISOString();
+  const [shifts, visits, expenses] = await Promise.all(
+    timedCollections().map((c) => recordsBetween(c, user, from, before).get())
+  );
+  return {
+    shifts: toShifts(shifts.docs),
+    visits: toVisits(visits.docs),
+    expenses: toExpenses(expenses.docs),
+    loadedSince: from,
+    hasOlder: from !== '' && (await findNewestRecordTime(user, from)) !== null,
   };
 }
 
@@ -1278,7 +1346,7 @@ async function syncUsersFromGoogleSheet(options?: {
       appsScriptUrl: targetUrl,
       lastUsersSyncAt: new Date().toISOString(),
       lastUsersSyncStatus: 'Synced',
-      lastUsersSyncError: undefined,
+      lastUsersSyncError: '',
       usersSyncCount: syncedCount,
     });
     return {ok: true, count: syncedCount};
@@ -1311,190 +1379,119 @@ async function getPhotoPayloadForSync(
   return {dataUrl: photo.dataUrl};
 }
 
-async function syncWorkspaceToAppsScript(
-  overrideUrl?: string
-): Promise<{ok: boolean; error?: string}> {
-  if (sheetSyncRunning) {
-    await updateWebhookConfig({pendingSheetRetry: true}).catch(() => undefined);
-    return {ok: true};
-  }
+type SheetSyncResult = {ok: boolean; error?: string};
 
-  let cfg: SheetWebhookConfig;
+let sheetSyncPromise: Promise<SheetSyncResult> | null = null;
+let sheetSyncRequestedAgain = false;
+let sheetRetryDelayMs = SHEET_RETRY_MIN_MS;
+let sheetNextRetryAtMs = 0;
+
+/**
+ * Sends records marked sheetPending to the Google Sheet. Only one sync runs at a
+ * time; a call made while one is running makes it look for new records again
+ * before it finishes, so nothing saved in between is missed.
+ */
+function syncWorkspaceToAppsScript(overrideUrl?: string): Promise<SheetSyncResult> {
+  if (sheetSyncPromise) {
+    sheetSyncRequestedAgain = true;
+    return sheetSyncPromise;
+  }
+  sheetSyncPromise = (async () => {
+    try {
+      let result: SheetSyncResult;
+      do {
+        sheetSyncRequestedAgain = false;
+        result = await sendPendingRecordsToSheet(overrideUrl);
+      } while (result.ok && sheetSyncRequestedAgain);
+      if (result.ok) {
+        sheetRetryDelayMs = SHEET_RETRY_MIN_MS;
+      } else {
+        sheetNextRetryAtMs = Date.now() + sheetRetryDelayMs;
+        sheetRetryDelayMs = Math.min(sheetRetryDelayMs * 2, SHEET_RETRY_MAX_MS);
+      }
+      return result;
+    } finally {
+      // Same synchronous step as the check above, so no request can slip in between
+      sheetSyncPromise = null;
+    }
+  })();
+  return sheetSyncPromise;
+}
+
+interface SheetPhoto {
+  photoId?: string;
+  knownLink?: string;
+  linkKey: string; // key of the link in the Apps Script reply
+  linkField: string; // field on the record that stores the link
+  payloadField: string; // field that carries the image to Apps Script
+}
+
+interface PendingSheetRecord {
+  doc: FirebaseFirestore.QueryDocumentSnapshot;
+  payload: Record<string, unknown>;
+  photos: SheetPhoto[];
+}
+
+function sheetPhotosFor(
+  kind: 'shifts' | 'visits' | 'expenses',
+  doc: FirebaseFirestore.QueryDocumentSnapshot
+): SheetPhoto[] {
+  const photo = (
+    idField: string,
+    linkKey: string,
+    linkField: string,
+    payloadField: string
+  ): SheetPhoto => ({
+    photoId: doc.get(idField),
+    knownLink: doc.get(linkField),
+    linkKey: `${linkKey}:${doc.id}`,
+    linkField,
+    payloadField,
+  });
+  if (kind === 'shifts') {
+    return [
+      photo('startPhotoId', 'shift_start', 'startPhotoDriveLink', 'startPhotoDataUrl'),
+      photo('endPhotoId', 'shift_end', 'endPhotoDriveLink', 'endPhotoDataUrl'),
+    ];
+  }
+  if (kind === 'visits') {
+    return [photo('photoId', 'visit', 'photoDriveLink', 'photoDataUrl')];
+  }
+  return [photo('billPhotoId', 'expense', 'billDriveLink', 'billPhotoDataUrl')];
+}
+
+async function sendPendingRecordsToSheet(overrideUrl?: string): Promise<SheetSyncResult> {
+  let targetUrl = '';
   try {
-    cfg = await getWebhookConfig();
-  } catch (err) {
-    return {ok: false, error: err instanceof Error ? err.message : 'Unable to read config.'};
-  }
-
-  const targetUrl = (overrideUrl ?? cfg.appsScriptUrl ?? '').trim();
-  if (!targetUrl) {
-    return {ok: false, error: 'No Google Apps Script Web App URL configured.'};
-  }
-  if (!isAllowedAppsScriptUrl(targetUrl)) {
-    const msg =
-      'Apps Script URL must start with https://script.google.com/macros/s/ and end with /exec.';
-    await updateWebhookConfig({
-      lastSyncStatus: 'Error',
-      lastError: msg,
-      pendingSheetRetry: false,
-    });
-    return {ok: false, error: msg};
-  }
-  if (!ENV_SHEET_SYNC_SECRET) {
-    const msg = 'SHEET_SYNC_SECRET is not configured in server Secrets.';
-    await updateWebhookConfig({
-      lastSyncStatus: 'Error',
-      lastError: msg,
-      pendingSheetRetry: true,
-    });
-    return {ok: false, error: msg};
-  }
-
-  sheetSyncRunning = true;
-  try {
-    const [shiftsSnap, farmersSnap, visitsSnap, expensesSnap, routesSnap, deletedExpSnap] =
-      await Promise.all([
-        COL.shifts().get(),
-        COL.farmers().get(),
-        COL.visits().get(),
-        COL.expenses().get(),
-        COL.routePoints().get(),
-        COL.deletedExpenses().get(),
-      ]);
-
-    const shiftsRaw = shiftsSnap.docs.map((d) => d.data() as DayShiftRecord);
-    const farmers = farmersSnap.docs.map((d) => d.data() as Farmer);
-    const visitsRaw = visitsSnap.docs.map((d) => d.data() as FarmerVisit);
-    const expensesRaw = expensesSnap.docs.map((d) => d.data() as FieldExpense);
-    const routePoints = routesSnap.docs.map((d) => d.data() as RouteBreadcrumb);
-    const deletedExpenseIds = deletedExpSnap.docs.map((d) => d.id);
-
-    // Attach photo data ONLY when not already uploaded to Drive (F5)
-    const shifts = await Promise.all(
-      shiftsRaw.map(async (s) => {
-        const startP = await getPhotoPayloadForSync(s.startPhotoId, s.startPhotoDriveLink);
-        const endP = await getPhotoPayloadForSync(s.endPhotoId, s.endPhotoDriveLink);
-        return {
-          ...stripShiftForClient(s),
-          startPhotoDataUrl: startP.dataUrl,
-          startPhotoDriveLink: startP.driveLink,
-          endPhotoDataUrl: endP.dataUrl,
-          endPhotoDriveLink: endP.driveLink,
-        };
-      })
-    );
-
-    const visits = await Promise.all(
-      visitsRaw.map(async (v) => {
-        const p = await getPhotoPayloadForSync(v.photoId, v.photoDriveLink);
-        return {
-          ...stripVisitForClient(v),
-          photoDataUrl: p.dataUrl,
-          photoDriveLink: p.driveLink,
-        };
-      })
-    );
-
-    const expenses = await Promise.all(
-      expensesRaw.map(async (e) => {
-        const p = await getPhotoPayloadForSync(e.billPhotoId, e.billDriveLink);
-        return {
-          ...stripExpenseForClient(e),
-          billPhotoDataUrl: p.dataUrl,
-          billDriveLink: p.driveLink,
-        };
-      })
-    );
-
-    // Do not send empty requests that would do unnecessary work (F3)
-    const hasAnyRecords =
-      shifts.length > 0 ||
-      farmers.length > 0 ||
-      visits.length > 0 ||
-      expenses.length > 0 ||
-      routePoints.length > 0 ||
-      deletedExpenseIds.length > 0;
-
-    if (!hasAnyRecords) {
-      await updateWebhookConfig({
-        appsScriptUrl: targetUrl,
-        lastAutoSyncAt: new Date().toISOString(),
-        lastSyncStatus: 'Synced',
-        lastError: undefined,
-        pendingSheetRetry: false,
-      });
-      return {ok: true};
+    targetUrl = (overrideUrl ?? (await getWebhookConfig()).appsScriptUrl ?? '').trim();
+    if (!targetUrl) {
+      return {ok: false, error: 'No Google Apps Script Web App URL configured.'};
+    }
+    if (!isAllowedAppsScriptUrl(targetUrl)) {
+      throw new Error(
+        'Apps Script URL must start with https://script.google.com/macros/s/ and end with /exec.'
+      );
+    }
+    if (!ENV_SHEET_SYNC_SECRET) {
+      throw new Error('SHEET_SYNC_SECRET is not configured in server Secrets.');
     }
 
-    const reply = await postToAppsScript(targetUrl, {
-      action: 'syncRecords',
-      records: {
-        shifts,
-        farmers,
-        visits,
-        expenses,
-        routePoints,
-        deletedExpenseIds,
-      },
-    });
-
-    // Persist newly created Drive links back to Firestore so each photo uploads ONLY ONCE (F5)
-    const photoLinks =
-      reply.photoLinks && typeof reply.photoLinks === 'object'
-        ? (reply.photoLinks as Record<string, string>)
-        : {};
-
-    for (const s of shiftsRaw) {
-      const startLink = photoLinks[`shift_start:${s.id}`];
-      const endLink = photoLinks[`shift_end:${s.id}`];
-      const patch: Partial<DayShiftRecord> = {};
-      if (startLink && !s.startPhotoDriveLink) {
-        patch.startPhotoDriveLink = startLink;
-        if (s.startPhotoId) {
-          await COL.photos().doc(s.startPhotoId).set({driveLink: startLink}, {merge: true});
-        }
-      }
-      if (endLink && !s.endPhotoDriveLink) {
-        patch.endPhotoDriveLink = endLink;
-        if (s.endPhotoId) {
-          await COL.photos().doc(s.endPhotoId).set({driveLink: endLink}, {merge: true});
-        }
-      }
-      if (Object.keys(patch).length > 0) {
-        await COL.shifts().doc(s.id).set(patch, {merge: true});
-      }
+    // Records whose photo Drive refused in this run; they stay pending for a later retry
+    const photoFailedIds = new Set<string>();
+    while (await sendOneSheetBatch(targetUrl, photoFailedIds)) {
+      // keep going until nothing is pending
     }
 
-    for (const v of visitsRaw) {
-      const visitLink = photoLinks[`visit:${v.id}`];
-      if (visitLink && !v.photoDriveLink) {
-        await COL.visits().doc(v.id).set({photoDriveLink: visitLink}, {merge: true});
-        if (v.photoId) {
-          await COL.photos().doc(v.photoId).set({driveLink: visitLink}, {merge: true});
-        }
-      }
+    if (photoFailedIds.size > 0) {
+      throw new Error(
+        `Google Drive did not save the photo of ${photoFailedIds.size} record(s). The rows were sent and the photos will be retried.`
+      );
     }
-
-    for (const e of expensesRaw) {
-      const billLink = photoLinks[`expense:${e.id}`];
-      if (billLink && !e.billDriveLink) {
-        await COL.expenses().doc(e.id).set({billDriveLink: billLink}, {merge: true});
-        if (e.billPhotoId) {
-          await COL.photos().doc(e.billPhotoId).set({driveLink: billLink}, {merge: true});
-        }
-      }
-    }
-
-    // Remove synced deleted-expense tombstones
-    for (const delId of deletedExpenseIds) {
-      await COL.deletedExpenses().doc(delId).delete().catch(() => undefined);
-    }
-
     await updateWebhookConfig({
       appsScriptUrl: targetUrl,
       lastAutoSyncAt: new Date().toISOString(),
       lastSyncStatus: 'Synced',
-      lastError: undefined,
+      lastError: '',
       pendingSheetRetry: false,
     });
     return {ok: true};
@@ -1502,14 +1499,140 @@ async function syncWorkspaceToAppsScript(
     const msg =
       err instanceof Error ? err.message : 'Failed to sync with Google Apps Script.';
     await updateWebhookConfig({
-      appsScriptUrl: targetUrl,
       lastSyncStatus: 'Error',
       lastError: msg,
       pendingSheetRetry: true,
     }).catch(() => undefined);
     return {ok: false, error: msg};
-  } finally {
-    sheetSyncRunning = false;
+  }
+}
+
+/** Sends one batch. Returns false when there was nothing left to send. */
+async function sendOneSheetBatch(
+  targetUrl: string,
+  photoFailedIds: Set<string>
+): Promise<boolean> {
+  const pending = (col: FirebaseFirestore.CollectionReference, limit: number) =>
+    col.where('sheetPending', '==', true).limit(limit).get();
+  const withPhotosLimit = SHEET_BATCH_RECORDS + photoFailedIds.size;
+
+  const [shifts, visits, expenses, farmers, routePoints, deletedExpenses] =
+    await Promise.all([
+      pending(COL.shifts(), withPhotosLimit),
+      pending(COL.visits(), withPhotosLimit),
+      pending(COL.expenses(), withPhotosLimit),
+      pending(COL.farmers(), 100),
+      pending(COL.routePoints(), 200),
+      COL.deletedExpenses().limit(200).get(),
+    ]);
+
+  // Photos are large, so a batch stops growing once it carries enough of them
+  let photoCount = 0;
+  const prepare = async (
+    kind: 'shifts' | 'visits' | 'expenses',
+    docs: FirebaseFirestore.QueryDocumentSnapshot[]
+  ): Promise<PendingSheetRecord[]> => {
+    const records: PendingSheetRecord[] = [];
+    for (const doc of docs) {
+      if (photoFailedIds.has(doc.ref.path)) continue;
+      if (photoCount >= SHEET_BATCH_PHOTOS) break;
+      const payload = stripInternalFields(doc.data()) as Record<string, unknown>;
+      const photos = sheetPhotosFor(kind, doc);
+      for (const photo of photos) {
+        const found = await getPhotoPayloadForSync(photo.photoId, photo.knownLink);
+        payload[photo.payloadField] = found.dataUrl;
+        payload[photo.linkField] = found.driveLink;
+        if (found.dataUrl) photoCount++;
+      }
+      records.push({doc, payload, photos});
+    }
+    return records;
+  };
+  const shiftRecords = await prepare('shifts', shifts.docs);
+  const visitRecords = await prepare('visits', visits.docs);
+  const expenseRecords = await prepare('expenses', expenses.docs);
+  const photoRecords = [...shiftRecords, ...visitRecords, ...expenseRecords];
+  const plainDocs = [...farmers.docs, ...routePoints.docs];
+
+  if (photoRecords.length + plainDocs.length + deletedExpenses.size === 0) return false;
+
+  const reply = await postToAppsScript(
+    targetUrl,
+    {
+      action: 'syncRecords',
+      records: {
+        shifts: shiftRecords.map((r) => r.payload),
+        visits: visitRecords.map((r) => r.payload),
+        expenses: expenseRecords.map((r) => r.payload),
+        farmers: farmers.docs.map((d) => stripInternalFields(d.data())),
+        routePoints: routePoints.docs.map((d) => stripInternalFields(d.data())),
+        deletedExpenseIds: deletedExpenses.docs.map((d) => d.id),
+      },
+    },
+    SHEET_SYNC_TIMEOUT_MS
+  );
+  const photoLinks =
+    reply.photoLinks && typeof reply.photoLinks === 'object'
+      ? (reply.photoLinks as Record<string, string>)
+      : {};
+
+  await Promise.all([
+    ...photoRecords.map(async ({doc, payload, photos}) => {
+      const update: Record<string, unknown> = {sheetPending: false};
+      for (const photo of photos) {
+        const link = photoLinks[photo.linkKey];
+        if (link) {
+          // Remember the Drive link so each photo is uploaded only once (F5)
+          update[photo.linkField] = link;
+          if (photo.photoId) {
+            await updateIfExists(COL.photos().doc(photo.photoId), {driveLink: link});
+          }
+        } else if (payload[photo.payloadField]) {
+          photoFailedIds.add(doc.ref.path);
+          update.sheetPending = true;
+        } else if (payload[photo.linkField]) {
+          update[photo.linkField] = payload[photo.linkField];
+        }
+      }
+      await confirmSent(doc, update);
+    }),
+    ...plainDocs.map((doc) => confirmSent(doc, {sheetPending: false})),
+    ...deletedExpenses.docs.map((d) => d.ref.delete()),
+  ]);
+  return true;
+}
+
+/**
+ * Clears the pending mark only if the record is still the version that was sent.
+ * If it changed or was deleted meanwhile, it stays as it is and is sent again.
+ */
+async function confirmSent(
+  doc: FirebaseFirestore.QueryDocumentSnapshot,
+  update: Record<string, unknown>
+): Promise<void> {
+  try {
+    await doc.ref.update(update, {lastUpdateTime: doc.updateTime});
+  } catch (err) {
+    const code = (err as {code?: unknown})?.code;
+    if (code !== 9 && code !== 5) throw err; // FAILED_PRECONDITION, NOT_FOUND
+  }
+}
+
+/** Marks every record for the Sheet. Reads everything, so it is for Admin use only. */
+async function markAllRecordsForSheet(): Promise<void> {
+  for (const col of [
+    COL.shifts(),
+    COL.visits(),
+    COL.expenses(),
+    COL.farmers(),
+    COL.routePoints(),
+  ]) {
+    const refs = (await col.select().get()).docs.map((d) => d.ref);
+    for (let i = 0; i < refs.length; i += 100) {
+      await Promise.all(
+        refs.slice(i, i + 100).map((ref) => updateIfExists(ref, {sheetPending: true}))
+      );
+    }
   }
 }
 
@@ -1522,7 +1645,7 @@ async function requireAuth(
   next: NextFunction
 ) {
   try {
-    await migrateLegacyJsonOnce();
+    await prepareDatabaseOnce();
     const header = req.headers.authorization || '';
     if (!header.startsWith('Bearer ')) {
       return res.status(401).json({error: 'Sign in required.'});
@@ -1589,10 +1712,10 @@ async function createApp() {
   // Public auth status (no PII, no secrets, no public setup)
   app.get('/api/auth/status', async (_req, res) => {
     try {
-      await migrateLegacyJsonOnce();
+      await prepareDatabaseOnce();
       const cfg = await getWebhookConfig();
       res.json({
-        adminPasswordConfigured: Boolean(ENV_ADMIN_PASSWORD),
+        adminConfigured: Boolean(ENV_ADMIN_PASSWORD),
         sheetSyncSecretConfigured: Boolean(ENV_SHEET_SYNC_SECRET),
         sheetUsersLinked: Boolean(
           cfg.lastUsersSyncStatus === 'Synced' && (cfg.usersSyncCount || 0) > 0
@@ -1608,7 +1731,7 @@ async function createApp() {
   // Sign in with Mobile Number / Email / "admin" + Password
   app.post('/api/auth/login', async (req, res) => {
     try {
-      await migrateLegacyJsonOnce();
+      await prepareDatabaseOnce();
       const {identifier, password} = (req.body || {}) as {
         identifier?: string;
         password?: string;
@@ -1640,17 +1763,17 @@ async function createApp() {
       let users = await listAllUsers();
       let user = findUserByIdentifier(users, rawId);
 
-      // Admin login strictly uses ADMIN_PASSWORD from Secrets (B1)
+      // The main Admin login strictly uses ADMIN_PASSWORD from Secrets (B1)
       const normId = normalizeLoginIdentifier(rawId);
-      const tryingAdminLogin = normId === 'admin' || user?.role === 'Admin';
-      if (tryingAdminLogin && !ENV_ADMIN_PASSWORD) {
+      const tryingMainAdmin = normId === 'admin' || isMainAdmin(user);
+      if (tryingMainAdmin && !ENV_ADMIN_PASSWORD) {
         return res.status(403).json({error: 'Admin password not configured'});
       }
 
-      // First-time Admin sign-in on an empty users collection when ADMIN_PASSWORD matches
+      // First sign-in of the main Admin creates the account when ADMIN_PASSWORD matches
       if (!user && normId === 'admin' && ENV_ADMIN_PASSWORD && timingSafeStringEqual(rawPw, ENV_ADMIN_PASSWORD)) {
         const adminDoc: StoredUser = {
-          id: 'usr-admin',
+          id: MAIN_ADMIN_ID,
           name: 'Admin',
           mobile: 'admin',
           role: 'Admin',
@@ -1668,8 +1791,10 @@ async function createApp() {
 
       const checkPassword = (candidate?: StoredUser): boolean => {
         if (!candidate || !candidate.active) return false;
-        if (candidate.role === 'Admin' && ENV_ADMIN_PASSWORD) {
-          return timingSafeStringEqual(rawPw, ENV_ADMIN_PASSWORD);
+        if (isMainAdmin(candidate)) {
+          return (
+            Boolean(ENV_ADMIN_PASSWORD) && timingSafeStringEqual(rawPw, ENV_ADMIN_PASSWORD)
+          );
         }
         return verifyPasswordHash(rawPw, candidate.passwordHash, candidate.passwordSalt);
       };
@@ -1677,7 +1802,7 @@ async function createApp() {
       let valid = checkPassword(user);
 
       // Retry Sheet user sync once on password mismatch in case password just changed in Sheet
-      if (!valid && !tryingAdminLogin && cfg.appsScriptUrl && ENV_SHEET_SYNC_SECRET) {
+      if (!valid && !tryingMainAdmin && cfg.appsScriptUrl && ENV_SHEET_SYNC_SECRET) {
         const refreshed = await syncUsersFromGoogleSheet({
           minCooldownMs: USERS_LOGIN_RETRY_COOLDOWN_MS,
         });
@@ -1735,6 +1860,19 @@ async function createApp() {
   app.get('/api/me', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       res.json(await buildWorkspaceResponse(req.authUser!));
+    } catch (err) {
+      return sendDatabaseError(res, err);
+    }
+  });
+
+  // Older shifts, visits and expenses, loaded only when someone asks for them
+  app.get('/api/me/older', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const before = new Date(String(req.query.before || ''));
+      if (Number.isNaN(before.getTime())) {
+        return res.status(400).json({error: 'A valid "before" date is required.'});
+      }
+      res.json(await loadOlderRecords(req.authUser!, before.toISOString()));
     } catch (err) {
       return sendDatabaseError(res, err);
     }
@@ -1807,22 +1945,14 @@ async function createApp() {
         const syncedAt = new Date().toISOString();
         const startGps = normalizeGps(body.gpsLocation);
 
-        let startPhotoId: string | undefined;
-        if (validatedPhoto) {
-          startPhotoId = `pht-shift-start-${shiftId}`;
-          await savePhotoDocument({
-            photoId: startPhotoId,
-            ownerUserId: user.id,
-            recordType: 'shift_start',
-            recordId: shiftId,
-            dataUrl: validatedPhoto,
-          });
-        }
+        const startPhotoId = validatedPhoto ? `pht-shift-start-${shiftId}` : undefined;
 
         const outcome = await db.runTransaction(async (tx) => {
           const existingById = await tx.get(shiftRef);
           if (existingById.exists) {
-            return {existed: true, shift: existingById.data() as DayShiftRecord};
+            const existing = existingById.data() as DayShiftRecord;
+            if (existing.userId !== user.id) return {foreign: true as const};
+            return {existed: true, shift: existing};
           }
 
           const activeSnap = await tx.get(
@@ -1849,11 +1979,32 @@ async function createApp() {
             needsReadingCheck: false,
             adjustments: [],
           };
-          tx.set(shiftRef, newShift);
+          tx.set(shiftRef, {
+            ...newShift,
+            ownerTime: makeOwnerTime(user.id, startTime),
+            openSince: startTime,
+            sheetPending: true,
+          });
+          // Saved together with the shift, so nobody can replace another shift's photo
+          if (startPhotoId && validatedPhoto) {
+            tx.set(
+              COL.photos().doc(startPhotoId),
+              makePhotoDocument({
+                photoId: startPhotoId,
+                ownerUserId: user.id,
+                recordType: 'shift_start',
+                recordId: shiftId,
+                dataUrl: validatedPhoto,
+              })
+            );
+          }
           return {existed: false, shift: newShift};
         });
 
-        if ('conflict' in outcome && outcome.conflict) {
+        if ('foreign' in outcome) {
+          return res.status(403).json({error: 'Shift ID belongs to another user.'});
+        }
+        if ('conflict' in outcome) {
           return res.status(400).json({
             error: 'An active shift is already running. Please end the current day first.',
           });
@@ -1872,12 +2023,9 @@ async function createApp() {
         if (!outcome.existed) {
           void syncWorkspaceToAppsScript();
         }
-        const workspace = await buildWorkspaceResponse(user);
         res.status(outcome.existed ? 200 : 201).json({
           shift: stripShiftForClient(outcome.shift),
-          shifts: workspace.shifts,
-          otherActiveShifts: workspace.otherActiveShifts,
-          profile: workspace.profile,
+          profile: buildProfile(user, outcome.shift.status === 'Active'),
         });
       } catch (err) {
         return sendDatabaseError(res, err);
@@ -1948,12 +2096,9 @@ async function createApp() {
 
         // Idempotent retry of an already-completed shift
         if (shift.status === 'Completed') {
-          const workspace = await buildWorkspaceResponse(user);
           return res.status(200).json({
             shift: stripShiftForClient(shift),
-            shifts: workspace.shifts,
-            otherActiveShifts: workspace.otherActiveShifts,
-            profile: workspace.profile,
+            profile: buildProfile(user, false),
           });
         }
 
@@ -1994,7 +2139,10 @@ async function createApp() {
           status: 'Completed',
           needsReadingCheck: distanceKm > HIGH_ODOMETER_DISTANCE_KM,
         };
-        await targetRef.set(updatedFields, {merge: true});
+        await targetRef.set(
+          {...updatedFields, openSince: null, sheetPending: true},
+          {merge: true}
+        );
 
         if (endGps) {
           await saveRoutePoint({
@@ -2007,12 +2155,9 @@ async function createApp() {
         }
 
         void syncWorkspaceToAppsScript();
-        const workspace = await buildWorkspaceResponse(user);
         res.json({
           shift: stripShiftForClient({...shift, ...updatedFields}),
-          shifts: workspace.shifts,
-          otherActiveShifts: workspace.otherActiveShifts,
-          profile: workspace.profile,
+          profile: buildProfile(user, false),
         });
       } catch (err) {
         return sendDatabaseError(res, err);
@@ -2085,14 +2230,9 @@ async function createApp() {
             nextDistance !== null ? nextDistance > HIGH_ODOMETER_DISTANCE_KM : false,
           adjustments,
         };
-        await ref.set(updates, {merge: true});
+        await ref.set({...updates, sheetPending: true}, {merge: true});
         void syncWorkspaceToAppsScript();
-        const workspace = await buildWorkspaceResponse(req.authUser!);
-        res.json({
-          shift: stripShiftForClient({...existing, ...updates}),
-          shifts: workspace.shifts,
-          otherActiveShifts: workspace.otherActiveShifts,
-        });
+        res.json({shift: stripShiftForClient({...existing, ...updates})});
       } catch (err) {
         return sendDatabaseError(res, err);
       }
@@ -2114,11 +2254,6 @@ async function createApp() {
         }
 
         const farmerId = sanitizeClientId(body.id, 'frm') || makeServerId('frm');
-        const farmerRef = COL.farmers().doc(farmerId);
-        const existingSnap = await farmerRef.get();
-        if (existingSnap.exists) {
-          return res.status(200).json(existingSnap.data() as Farmer);
-        }
 
         const nowIso = new Date().toISOString();
         const plots: VineyardPlot[] = body.plots.map((p, idx) => {
@@ -2170,9 +2305,13 @@ async function createApp() {
           syncedAt: nowIso,
         };
 
-        await farmerRef.set(newFarmer);
-        void syncWorkspaceToAppsScript();
-        res.status(201).json(newFarmer);
+        let created = false;
+        const saved = await writeFarmer(farmerId, (current) => {
+          created = !current;
+          return current ? null : newFarmer;
+        });
+        if (created) void syncWorkspaceToAppsScript();
+        res.status(created ? 201 : 200).json(saved);
       } catch (err) {
         return sendDatabaseError(res, err);
       }
@@ -2191,9 +2330,9 @@ async function createApp() {
         if (!snap.exists) {
           return res.status(404).json({error: 'Farmer not found.'});
         }
-        const farmer = snap.data() as Farmer;
+        const stored = snap.data() as Farmer;
 
-        if (user.role !== 'Admin' && farmer.createdByUserId !== user.id) {
+        if (user.role !== 'Admin' && stored.createdByUserId !== user.id) {
           return res.status(403).json({
             error: 'You can only edit farmers that you registered.',
           });
@@ -2204,114 +2343,120 @@ async function createApp() {
           updatePlot?: VineyardPlot;
         };
 
-        if (body.farmerName?.trim()) farmer.farmerName = body.farmerName.trim();
-        if (body.mobile?.trim()) farmer.mobile = body.mobile.trim();
-        if (body.village?.trim()) farmer.village = body.village.trim();
-        if (body.soilType) farmer.soilType = body.soilType;
+        const saved = await writeFarmer(farmerRef.id, (farmer) => {
+          if (!farmer) return null;
+          if (body.farmerName?.trim()) farmer.farmerName = body.farmerName.trim();
+          if (body.mobile?.trim()) farmer.mobile = body.mobile.trim();
+          if (body.village?.trim()) farmer.village = body.village.trim();
+          if (body.soilType) farmer.soilType = body.soilType;
 
-        const nextPlots = [...(farmer.plots || [])];
+          const nextPlots = [...(farmer.plots || [])];
 
-        if (body.addPlot) {
-          const newPlotId = sanitizeClientId(body.addPlot.id, 'plt') || makeServerId('plt');
-          if (!nextPlots.some((p) => p.id === newPlotId)) {
-            const nextNum = nextPlots.length + 1;
-            const pruningDate =
-              typeof body.addPlot.dateOfPruning === 'string'
-                ? body.addPlot.dateOfPruning.trim()
-                : '';
-            const maturityDays = normalizeMaturityDays(body.addPlot.maturityDays);
-            const harvestDate =
-              body.addPlot.dateOfHarvest?.trim() ||
-              (pruningDate && maturityDays
-                ? addDaysToIsoDateUtc(pruningDate, maturityDays)
-                : '');
-            const acreage = Number(body.addPlot.acreage) || 0;
-            const perAcre = Number(body.addPlot.expectedYieldPerAcreMt) || 0;
-            const computedTotal =
-              perAcre > 0 && acreage > 0
-                ? Number((acreage * perAcre).toFixed(1))
-                : Number(body.addPlot.expectedYieldMt) || 0;
-            nextPlots.push({
-              ...body.addPlot,
-              id: newPlotId,
-              plotCode: body.addPlot.plotCode?.trim() || `PLT-P${nextNum}`,
-              plotName: body.addPlot.plotName?.trim() || '',
-              acreage,
-              dateOfPruning: pruningDate,
-              maturityDays,
-              dateOfHarvest: harvestDate,
-              plantationAgeYears: Number(body.addPlot.plantationAgeYears) || 0,
-              numberOfPlants: Math.max(0, Math.round(Number(body.addPlot.numberOfPlants) || 0)),
-              stage: body.addPlot.stage || '',
-              expectedYieldPerAcreMt: perAcre || undefined,
-              expectedYieldMt: computedTotal,
-              expectedHarvestYieldMt:
-                Number(body.addPlot.expectedHarvestYieldMt) || computedTotal,
-              procuredQtyKg: Number(body.addPlot.procuredQtyKg) || 0,
-              brixLevel: Number(body.addPlot.brixLevel) || 0,
-              exportGrade: normalizeExportGrade(body.addPlot.exportGrade),
-            });
-          }
-        }
-
-        if (body.updatePlot) {
-          const idx = nextPlots.findIndex((p) => p.id === body.updatePlot!.id);
-          if (idx !== -1) {
-            const existingPlot = nextPlots[idx];
-            const pruningDate =
-              body.updatePlot.dateOfPruning !== undefined
-                ? String(body.updatePlot.dateOfPruning).trim()
-                : existingPlot.dateOfPruning;
-            const maturityDays = normalizeMaturityDays(body.updatePlot.maturityDays);
-            const harvestDate =
-              body.updatePlot.dateOfHarvest?.trim() ||
-              (pruningDate && maturityDays
-                ? addDaysToIsoDateUtc(pruningDate, maturityDays)
-                : '');
-            const acreage =
-              body.updatePlot.acreage !== undefined
-                ? Number(body.updatePlot.acreage) || 0
-                : existingPlot.acreage;
-            const perAcre =
-              body.updatePlot.expectedYieldPerAcreMt !== undefined
-                ? Number(body.updatePlot.expectedYieldPerAcreMt) || 0
-                : existingPlot.expectedYieldPerAcreMt || 0;
-            const computedTotal =
-              perAcre > 0 && acreage > 0
-                ? Number((acreage * perAcre).toFixed(1))
-                : Number(body.updatePlot.expectedYieldMt) || 0;
-            nextPlots[idx] = {
-              ...existingPlot,
-              ...body.updatePlot,
-              acreage,
-              dateOfPruning: pruningDate,
-              maturityDays,
-              dateOfHarvest: harvestDate,
-              numberOfPlants: Math.max(
-                0,
-                Math.round(Number(body.updatePlot.numberOfPlants) || 0)
-              ),
-              stage: body.updatePlot.stage ?? existingPlot.stage ?? '',
-              expectedYieldPerAcreMt: perAcre || undefined,
-              expectedYieldMt: computedTotal,
-              expectedHarvestYieldMt:
+          if (body.addPlot) {
+            const newPlotId = sanitizeClientId(body.addPlot.id, 'plt') || makeServerId('plt');
+            if (!nextPlots.some((p) => p.id === newPlotId)) {
+              const nextNum = nextPlots.length + 1;
+              const pruningDate =
+                typeof body.addPlot.dateOfPruning === 'string'
+                  ? body.addPlot.dateOfPruning.trim()
+                  : '';
+              const maturityDays = normalizeMaturityDays(body.addPlot.maturityDays);
+              const harvestDate =
+                body.addPlot.dateOfHarvest?.trim() ||
+                (pruningDate && maturityDays
+                  ? addDaysToIsoDateUtc(pruningDate, maturityDays)
+                  : '');
+              const acreage = Number(body.addPlot.acreage) || 0;
+              const perAcre = Number(body.addPlot.expectedYieldPerAcreMt) || 0;
+              const computedTotal =
                 perAcre > 0 && acreage > 0
-                  ? computedTotal
-                  : Number(body.updatePlot.expectedHarvestYieldMt) || computedTotal,
-              brixLevel:
-                body.updatePlot.brixLevel !== undefined
-                  ? Number(body.updatePlot.brixLevel) || 0
-                  : existingPlot.brixLevel,
-              exportGrade: normalizeExportGrade(body.updatePlot.exportGrade),
-            };
+                  ? Number((acreage * perAcre).toFixed(1))
+                  : Number(body.addPlot.expectedYieldMt) || 0;
+              nextPlots.push({
+                ...body.addPlot,
+                id: newPlotId,
+                plotCode: body.addPlot.plotCode?.trim() || `PLT-P${nextNum}`,
+                plotName: body.addPlot.plotName?.trim() || '',
+                acreage,
+                dateOfPruning: pruningDate,
+                maturityDays,
+                dateOfHarvest: harvestDate,
+                plantationAgeYears: Number(body.addPlot.plantationAgeYears) || 0,
+                numberOfPlants: Math.max(0, Math.round(Number(body.addPlot.numberOfPlants) || 0)),
+                stage: body.addPlot.stage || '',
+                expectedYieldPerAcreMt: perAcre || undefined,
+                expectedYieldMt: computedTotal,
+                expectedHarvestYieldMt:
+                  Number(body.addPlot.expectedHarvestYieldMt) || computedTotal,
+                procuredQtyKg: Number(body.addPlot.procuredQtyKg) || 0,
+                brixLevel: Number(body.addPlot.brixLevel) || 0,
+                exportGrade: normalizeExportGrade(body.addPlot.exportGrade),
+              });
+            }
           }
-        }
 
-        farmer.plots = nextPlots;
-        farmer.syncedAt = new Date().toISOString();
-        await farmerRef.set(farmer);
+          if (body.updatePlot) {
+            const idx = nextPlots.findIndex((p) => p.id === body.updatePlot!.id);
+            if (idx !== -1) {
+              const existingPlot = nextPlots[idx];
+              const pruningDate =
+                body.updatePlot.dateOfPruning !== undefined
+                  ? String(body.updatePlot.dateOfPruning).trim()
+                  : existingPlot.dateOfPruning;
+              const maturityDays = normalizeMaturityDays(body.updatePlot.maturityDays);
+              const harvestDate =
+                body.updatePlot.dateOfHarvest?.trim() ||
+                (pruningDate && maturityDays
+                  ? addDaysToIsoDateUtc(pruningDate, maturityDays)
+                  : '');
+              const acreage =
+                body.updatePlot.acreage !== undefined
+                  ? Number(body.updatePlot.acreage) || 0
+                  : existingPlot.acreage;
+              const perAcre =
+                body.updatePlot.expectedYieldPerAcreMt !== undefined
+                  ? Number(body.updatePlot.expectedYieldPerAcreMt) || 0
+                  : existingPlot.expectedYieldPerAcreMt || 0;
+              const computedTotal =
+                perAcre > 0 && acreage > 0
+                  ? Number((acreage * perAcre).toFixed(1))
+                  : Number(body.updatePlot.expectedYieldMt) || 0;
+              nextPlots[idx] = {
+                ...existingPlot,
+                ...body.updatePlot,
+                acreage,
+                dateOfPruning: pruningDate,
+                maturityDays,
+                dateOfHarvest: harvestDate,
+                numberOfPlants: Math.max(
+                  0,
+                  Math.round(Number(body.updatePlot.numberOfPlants) || 0)
+                ),
+                stage: body.updatePlot.stage ?? existingPlot.stage ?? '',
+                expectedYieldPerAcreMt: perAcre || undefined,
+                expectedYieldMt: computedTotal,
+                expectedHarvestYieldMt:
+                  perAcre > 0 && acreage > 0
+                    ? computedTotal
+                    : Number(body.updatePlot.expectedHarvestYieldMt) || computedTotal,
+                brixLevel:
+                  body.updatePlot.brixLevel !== undefined
+                    ? Number(body.updatePlot.brixLevel) || 0
+                    : existingPlot.brixLevel,
+                exportGrade: normalizeExportGrade(body.updatePlot.exportGrade),
+              };
+            }
+          }
+
+          farmer.plots = nextPlots;
+          farmer.syncedAt = new Date().toISOString();
+          return farmer;
+        });
+        if (!saved) {
+          return res.status(404).json({error: 'Farmer not found.'});
+        }
         void syncWorkspaceToAppsScript();
-        res.json(farmer);
+        res.json(saved);
       } catch (err) {
         return sendDatabaseError(res, err);
       }
@@ -2344,7 +2489,7 @@ async function createApp() {
                 photoId = `pht-visit-${visitId}`;
                 await savePhotoDocument({
                   photoId,
-                  ownerUserId: user.id,
+                  ownerUserId: existingVisit.userId || user.id,
                   recordType: 'visit',
                   recordId: visitId,
                   fileName: body.photoFileName,
@@ -2361,16 +2506,19 @@ async function createApp() {
               photoFileName: body.photoFileName || existingVisit.photoFileName,
               syncedAt: new Date().toISOString(),
             };
-            await visitRef.set(updates, {merge: true});
+            await visitRef.set(
+              {...updates, openSince: null, sheetPending: true},
+              {merge: true}
+            );
             Object.assign(existingVisit, updates);
             void syncWorkspaceToAppsScript();
           }
           const farmerSnap = await COL.farmers().doc(existingVisit.farmerId).get();
-          const workspace = await buildWorkspaceResponse(user);
           return res.status(200).json({
             visit: stripVisitForClient(existingVisit),
-            farmer: farmerSnap.exists ? (farmerSnap.data() as Farmer) : undefined,
-            profile: workspace.profile,
+            farmer: farmerSnap.exists
+              ? stripInternalFields(farmerSnap.data() as Farmer)
+              : undefined,
           });
         }
 
@@ -2397,7 +2545,7 @@ async function createApp() {
         if (!farmerSnap.exists) {
           return res.status(404).json({error: 'Farmer not found.'});
         }
-        const farmer = farmerSnap.data() as Farmer;
+        let farmer = stripInternalFields(farmerSnap.data() as Farmer);
 
         const checkInTime = normalizeActionTimestamp(body.checkInTime);
         const syncedAt = new Date().toISOString();
@@ -2464,25 +2612,16 @@ async function createApp() {
               : undefined,
         };
 
-        await createIfNotExists(visitRef, visit as unknown as Record<string, unknown>);
+        await createIfNotExists(visitRef, {
+          ...visit,
+          ownerTime: makeOwnerTime(user.id, checkInTime),
+          openSince: isInProgress ? checkInTime : null,
+          sheetPending: true,
+        });
 
         // Update farmer plot metadata ONLY if caller owns the farmer or is Admin (B5)
         if (user.role === 'Admin' || farmer.createdByUserId === user.id) {
-          for (const snapPlot of visit.plotsInspected) {
-            const plot = farmer.plots.find((p) => p.id === snapPlot.plotId);
-            if (plot) {
-              plot.dateOfPruning = snapPlot.dateOfPruning || plot.dateOfPruning;
-              if (snapPlot.maturityDays) plot.maturityDays = snapPlot.maturityDays;
-              plot.dateOfHarvest = snapPlot.dateOfHarvest || plot.dateOfHarvest;
-              if (snapPlot.stage) plot.stage = snapPlot.stage;
-              if (snapPlot.expectedHarvestYieldMt > 0) {
-                plot.expectedHarvestYieldMt = snapPlot.expectedHarvestYieldMt;
-              }
-              if (snapPlot.brixLevel > 0) plot.brixLevel = snapPlot.brixLevel;
-              plot.exportGrade = snapPlot.exportGrade;
-            }
-          }
-          await farmerRef.set(farmer);
+          farmer = (await applyInspectionToFarmer(farmer.id, visit.plotsInspected)) || farmer;
         }
 
         if (gpsLocation) {
@@ -2498,12 +2637,7 @@ async function createApp() {
         }
 
         void syncWorkspaceToAppsScript();
-        const workspace = await buildWorkspaceResponse(user);
-        res.status(201).json({
-          visit: stripVisitForClient(visit),
-          farmer,
-          profile: workspace.profile,
-        });
+        res.status(201).json({visit: stripVisitForClient(visit), farmer});
       } catch (err) {
         return sendDatabaseError(res, err);
       }
@@ -2538,10 +2672,7 @@ async function createApp() {
 
         const outIso = normalizeActionTimestamp(body.checkOutTime);
         const syncedAt = new Date().toISOString();
-        const gpsOut =
-          body.gpsLocation !== undefined
-            ? normalizeGps(body.gpsLocation)
-            : visit.gpsLocation;
+        const gpsOut = normalizeGps(body.gpsLocation);
 
         let photoId = visit.photoId;
         if (body.photoDataUrl) {
@@ -2575,7 +2706,7 @@ async function createApp() {
             body.photoFileName !== undefined
               ? String(body.photoFileName || '').slice(0, 180) || undefined
               : visit.photoFileName,
-          gpsLocation: gpsOut,
+          gpsLocation: gpsOut || visit.gpsLocation, // no GPS now keeps the punch-in location
         };
 
         let updatedFarmer: Farmer | undefined;
@@ -2596,32 +2727,21 @@ async function createApp() {
               exportGrade: normalizeExportGrade(p.exportGrade),
             };
           });
-          const farmerRef = COL.farmers().doc(visit.farmerId);
-          const farmerSnap = await farmerRef.get();
-          if (farmerSnap.exists) {
-            const farmer = farmerSnap.data() as Farmer;
-            if (user.role === 'Admin' || farmer.createdByUserId === user.id) {
-              for (const snapPlot of updates.plotsInspected) {
-                const plot = farmer.plots.find((p) => p.id === snapPlot.plotId);
-                if (plot) {
-                  plot.dateOfPruning = snapPlot.dateOfPruning || plot.dateOfPruning;
-                  if (snapPlot.maturityDays) plot.maturityDays = snapPlot.maturityDays;
-                  plot.dateOfHarvest = snapPlot.dateOfHarvest || plot.dateOfHarvest;
-                  if (snapPlot.stage) plot.stage = snapPlot.stage;
-                  if (snapPlot.expectedHarvestYieldMt > 0) {
-                    plot.expectedHarvestYieldMt = snapPlot.expectedHarvestYieldMt;
-                  }
-                  if (snapPlot.brixLevel > 0) plot.brixLevel = snapPlot.brixLevel;
-                  plot.exportGrade = snapPlot.exportGrade;
-                }
-              }
-              await farmerRef.set(farmer);
-              updatedFarmer = farmer;
-            }
+          const farmerSnap = await COL.farmers().doc(visit.farmerId).get();
+          if (
+            farmerSnap.exists &&
+            (user.role === 'Admin' || farmerSnap.get('createdByUserId') === user.id)
+          ) {
+            updatedFarmer =
+              (await applyInspectionToFarmer(visit.farmerId, updates.plotsInspected)) ||
+              undefined;
           }
         }
 
-        await visitRef.set(updates, {merge: true});
+        await visitRef.set(
+          {...updates, openSince: null, sheetPending: true},
+          {merge: true}
+        );
         if (gpsOut) {
           await saveRoutePoint({
             id: `rpt-vout-${visit.id}`,
@@ -2633,11 +2753,9 @@ async function createApp() {
         }
 
         void syncWorkspaceToAppsScript();
-        const workspace = await buildWorkspaceResponse(user);
         res.json({
           visit: stripVisitForClient({...visit, ...updates}),
           farmer: updatedFarmer,
-          profile: workspace.profile,
         });
       } catch (err) {
         return sendDatabaseError(res, err);
@@ -2741,7 +2859,12 @@ async function createApp() {
           syncedAt,
         };
 
-        await createIfNotExists(expenseRef, expense as unknown as Record<string, unknown>);
+        await createIfNotExists(expenseRef, {
+          ...expense,
+          ownerTime: makeOwnerTime(user.id, createdAt),
+          openSince: createdAt,
+          sheetPending: true,
+        });
         void syncWorkspaceToAppsScript();
         res.status(201).json(stripExpenseForClient(expense));
       } catch (err) {
@@ -2782,7 +2905,7 @@ async function createApp() {
           decidedByName: req.authUser!.name,
           decidedAt: new Date().toISOString(),
         };
-        await ref.set(updates, {merge: true});
+        await ref.set({...updates, openSince: null, sheetPending: true}, {merge: true});
         void syncWorkspaceToAppsScript();
         res.json(stripExpenseForClient({...existing, ...updates}));
       } catch (err) {
@@ -2848,16 +2971,20 @@ async function createApp() {
           });
         }
 
+        const previousUrl = (await getWebhookConfig()).appsScriptUrl;
         const cfg = await updateWebhookConfig({
           appsScriptUrl: trimmed,
           lastSyncStatus: 'Idle',
-          lastError: undefined,
+          lastError: '',
           pendingSheetRetry: false,
         });
 
         if (trimmed && ENV_SHEET_SYNC_SECRET) {
           void syncUsersFromGoogleSheet({force: true, overrideUrl: trimmed});
-          void syncWorkspaceToAppsScript(trimmed);
+          // A different Sheet starts empty, so it needs every record
+          void (previousUrl === trimmed ? Promise.resolve() : markAllRecordsForSheet())
+            .then(() => syncWorkspaceToAppsScript(trimmed))
+            .catch((err) => console.error('[Sheet sync]', err));
         }
 
         res.json({sheetWebhookConfig: cfg});
@@ -2874,7 +3001,10 @@ async function createApp() {
     async (req, res) => {
       try {
         const cfg = await getWebhookConfig();
-        const {appsScriptUrl} = (req.body || {}) as {appsScriptUrl?: string};
+        const {appsScriptUrl, full} = (req.body || {}) as {
+          appsScriptUrl?: string;
+          full?: boolean;
+        };
         const trimmed = (appsScriptUrl || cfg.appsScriptUrl || '').trim();
 
         if (!trimmed || !isAllowedAppsScriptUrl(trimmed)) {
@@ -2885,10 +3015,14 @@ async function createApp() {
         }
 
         await updateWebhookConfig({appsScriptUrl: trimmed, lastSyncStatus: 'Idle'});
-        const [result] = await Promise.all([
+        if (full === true || trimmed !== cfg.appsScriptUrl) {
+          await markAllRecordsForSheet();
+        }
+        const [recordsResult, usersResult] = await Promise.all([
           syncWorkspaceToAppsScript(trimmed),
           syncUsersFromGoogleSheet({force: true, overrideUrl: trimmed}),
         ]);
+        const result = recordsResult.ok ? usersResult : recordsResult;
         const updatedCfg = await getWebhookConfig();
         const users = await listAllUsers();
 
@@ -3024,6 +3158,11 @@ async function createApp() {
         const target = await getUserById(userId);
         if (!target) {
           return res.status(404).json({error: 'User not found.'});
+        }
+        if (isMainAdmin(target)) {
+          return res.status(400).json({
+            error: 'The main Admin password is ADMIN_PASSWORD in the app Secrets. Change it there.',
+          });
         }
 
         const {password} = (req.body || {}) as {password?: string};
@@ -3161,7 +3300,7 @@ async function createApp() {
           COL.deletedExpenses(),
         ];
         for (const col of colsToClear) {
-          const snap = await col.get();
+          const snap = await col.select().get();
           let batch = db.batch();
           let count = 0;
           for (const doc of snap.docs) {
@@ -3175,6 +3314,10 @@ async function createApp() {
           }
           if (count > 0) await batch.commit();
         }
+        // Tells every server to forget its cached farmers
+        await COL.settings()
+          .doc(FARMERS_REVISION_DOC_ID)
+          .set({epoch: crypto.randomUUID()}, {merge: true});
         res.json(await buildWorkspaceResponse(req.authUser!));
       } catch (err) {
         return sendDatabaseError(res, err);
@@ -3186,10 +3329,10 @@ async function createApp() {
   setInterval(() => {
     void (async () => {
       try {
-        if (!ENV_SHEET_SYNC_SECRET) return;
+        if (!ENV_SHEET_SYNC_SECRET || Date.now() < sheetNextRetryAtMs) return;
         const cfg = await getWebhookConfig();
         if (cfg.appsScriptUrl && cfg.pendingSheetRetry) {
-          await syncWorkspaceToAppsScript(cfg.appsScriptUrl);
+          await syncWorkspaceToAppsScript();
         }
       } catch {
         // Retry again next tick
@@ -3215,6 +3358,12 @@ async function createApp() {
   const port = Number(process.env.PORT) || 3000;
   app.listen(port, '0.0.0.0', () => {
     console.log(`VitiForce field app listening on http://0.0.0.0:${port}`);
+    // Send anything that was still waiting for the Sheet when the server stopped
+    if (ENV_SHEET_SYNC_SECRET) {
+      void prepareDatabaseOnce()
+        .then(() => syncWorkspaceToAppsScript())
+        .catch(() => undefined);
+    }
   });
 }
 

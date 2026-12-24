@@ -21,7 +21,7 @@ interface SheetSetupModalProps {
   config?: SheetWebhookConfig;
   onClose: () => void;
   onSaveUrl: (appsScriptUrl: string) => Promise<void>;
-  onSyncNow: (appsScriptUrl: string) => Promise<void>;
+  onSyncNow: (appsScriptUrl: string, full?: boolean) => Promise<void>;
 }
 
 export const SheetSetupModal: React.FC<SheetSetupModalProps> = ({
@@ -98,13 +98,17 @@ export const SheetSetupModal: React.FC<SheetSetupModalProps> = ({
     }
   };
 
-  const handleSyncNow = async () => {
+  const handleSyncNow = async (full: boolean) => {
     if (!url.trim()) return;
     setSyncing(true);
     setStatusMessage(null);
     try {
-      await onSyncNow(url.trim());
-      setStatusMessage('All shifts, plots, visits & expenses pushed to Grape Monitoring.');
+      await onSyncNow(url.trim(), full);
+      setStatusMessage(
+        full
+          ? 'Every record was sent to the Sheet again.'
+          : 'New and changed records were sent to the Sheet.'
+      );
     } catch (err) {
       setStatusMessage(
         err instanceof Error ? err.message : 'Failed to push data to Apps Script URL.'
@@ -184,13 +188,26 @@ export const SheetSetupModal: React.FC<SheetSetupModalProps> = ({
               <button
                 type="button"
                 disabled={syncing || !url.trim()}
-                onClick={handleSyncNow}
+                onClick={() => handleSyncNow(false)}
                 className="min-h-[42px] px-3.5 py-2 rounded-lg text-xs font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 disabled:opacity-50 inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                {syncing ? 'Pushing...' : 'Push All Now'}
+                {syncing ? 'Sending...' : 'Sync Now'}
               </button>
             </div>
+
+            <p className="text-xs text-slate-500">
+              Only new and changed records are sent. If rows were deleted from the Sheet,{' '}
+              <button
+                type="button"
+                disabled={syncing || !url.trim()}
+                onClick={() => handleSyncNow(true)}
+                className="font-semibold text-emerald-800 underline cursor-pointer disabled:opacity-50"
+              >
+                sync everything again
+              </button>
+              . This reads every record, so use it only when needed.
+            </p>
 
             {statusMessage && (
               <p className="text-xs font-medium text-emerald-700">{statusMessage}</p>
