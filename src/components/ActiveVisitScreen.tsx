@@ -2,6 +2,7 @@ import {useEffect, useMemo, useState, type ChangeEvent, type FormEvent} from 're
 import {Camera, Clock, LogOut, WifiOff, X} from 'lucide-react';
 import {
   EXPORT_GRADE_OPTIONS,
+  optionsWithCurrent,
   type ExportGrade,
   type Farmer,
   type FarmerVisit,
@@ -499,7 +500,7 @@ export function ActiveVisitScreen({
                             }
                             className="w-full px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-md"
                           >
-                            {EXPORT_GRADE_OPTIONS.map((g) => (
+                            {optionsWithCurrent(EXPORT_GRADE_OPTIONS, snap.exportGrade).map((g) => (
                               <option key={g} value={g}>
                                 {g}
                               </option>

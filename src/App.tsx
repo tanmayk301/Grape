@@ -1618,7 +1618,7 @@ export default function App() {
   const handleUpdateUser = useCallback(
     async (
       userId: string,
-      changes: {active?: boolean; petrolRatePerKm?: number}
+      changes: {active?: boolean; petrolRatePerKm?: number; jobTitle?: string}
     ) => {
       const res = await fetch(`/api/admin/users/${userId}`, {
         method: 'PATCH',
