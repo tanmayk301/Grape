@@ -24,7 +24,7 @@ interface TeamManagementViewProps {
   onResetPassword: (userId: string, password?: string) => Promise<GeneratedCredential>;
   onUpdateUser: (
     userId: string,
-    changes: {active?: boolean; petrolRatePerKm?: number}
+    changes: {active?: boolean; petrolRatePerKm?: number; jobTitle?: string}
   ) => Promise<void>;
   onDeleteUser: (userId: string) => Promise<void>;
   onClearOperationalData: () => Promise<void>;
@@ -61,6 +61,48 @@ function PetrolRateField({
         onChange={(e) => setValue(e.target.value)}
         aria-label={`Petrol rate per km for ${user.name}`}
         className="w-20 px-2 py-1.5 min-h-[34px] font-mono border border-slate-200 rounded-lg"
+      />
+      {changed && (
+        <button
+          type="submit"
+          disabled={disabled}
+          className="px-2.5 py-1.5 min-h-[34px] rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-medium cursor-pointer disabled:opacity-50"
+        >
+          Save
+        </button>
+      )}
+    </form>
+  );
+}
+
+function JobTitleField({
+  user,
+  disabled,
+  onSave,
+}: {
+  user: UserAccount;
+  disabled: boolean;
+  onSave: (jobTitle: string) => void;
+}) {
+  const [value, setValue] = useState(user.jobTitle || '');
+  const next = value.trim();
+  const changed = next !== (user.jobTitle || '');
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (changed) onSave(next);
+      }}
+      className="flex items-center gap-1.5"
+    >
+      <input
+        type="text"
+        maxLength={60}
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+        placeholder={user.role}
+        aria-label={`Job title for ${user.name}`}
+        className="w-44 px-2 py-1.5 min-h-[34px] border border-slate-200 rounded-lg"
       />
       {changed && (
         <button
@@ -298,6 +340,7 @@ export function TeamManagementView({
               <tr className="border-b border-slate-100 bg-slate-50/60 text-[11px] font-semibold text-slate-500">
                 <th className="py-2.5 px-5">Name</th>
                 <th className="py-2.5 px-3">Role</th>
+                <th className="py-2.5 px-3">Job Title</th>
                 <th className="py-2.5 px-3">Mobile / Login</th>
                 <th className="py-2.5 px-3">Zone</th>
                 <th className="py-2.5 px-3">Petrol ₹ / km</th>
@@ -329,6 +372,14 @@ export function TeamManagementView({
                           From Sheet
                         </div>
                       )}
+                    </td>
+                    <td className="py-3 px-3">
+                      <JobTitleField
+                        key={u.jobTitle || ''}
+                        user={u}
+                        disabled={busy}
+                        onSave={(jobTitle) => handleUpdate(u, {jobTitle})}
+                      />
                     </td>
                     <td className="py-3 px-3 font-mono tabular-nums text-slate-700">
                       {u.mobile}
