@@ -7,10 +7,12 @@ import {
   type ExportGrade,
   type Farmer,
   type GrowthStage,
+  type LatLng,
   type SoilType,
   type VineyardPlot,
 } from '../types/fieldForce';
 import {addDaysToIsoDate, daysBetween, formatGpsText, formatKg} from '../utils/formatters';
+import {AddFarmerLocation} from './AddFarmerLocation';
 
 interface FarmerRegistryViewProps {
   farmers: Farmer[];
@@ -24,6 +26,7 @@ interface FarmerRegistryViewProps {
       soilType?: SoilType;
       addPlot?: Omit<VineyardPlot, 'id'>;
       updatePlot?: VineyardPlot;
+      gpsLocation?: LatLng;
     }
   ) => Promise<void>;
   onLogVisitForFarmer: (farmerId: string) => void;
@@ -357,9 +360,15 @@ export function FarmerRegistryView({
                       !farmer.createdByUserId ||
                       farmer.createdByUserId === currentUserId;
                     return (
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex flex-wrap items-center gap-2">
                         {canEditFarmer && (
                           <>
+                            <AddFarmerLocation
+                              farmer={farmer}
+                              onSave={(gpsLocation) =>
+                                onUpdateFarmer(farmer.id, {gpsLocation})
+                              }
+                            />
                             <select
                               aria-label={`Soil type for ${farmer.farmerName}`}
                               value={farmer.soilType}

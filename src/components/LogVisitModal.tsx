@@ -1,4 +1,4 @@
-import {useEffect, useMemo, useRef, useState, type FormEvent} from 'react';
+import {useEffect, useMemo, useState, type FormEvent} from 'react';
 import {Check, Gauge, LogIn, Play, Search, UserPlus, X} from 'lucide-react';
 import {
   type Farmer,
@@ -6,7 +6,8 @@ import {
   type PlotVisitSnapshot,
   type VisitType,
 } from '../types/fieldForce';
-import {captureDeviceGps} from '../utils/formatters';
+import {useGpsCapture} from '../utils/location';
+import {GpsStatus} from './GpsStatus';
 
 interface LogVisitModalProps {
   open: boolean;
@@ -49,8 +50,8 @@ export function LogVisitModal({
   const [visitType, setVisitType] = useState<VisitType>(
     'Deal Finalization / Negotiation'
   );
-  const [gpsLocation, setGpsLocation] = useState<LatLng | null>(null);
-  const gpsPromiseRef = useRef<Promise<LatLng | null> | null>(null);
+  const gps = useGpsCapture(open && hasActiveShift);
+  const [locationMissing, setLocationMissing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -81,23 +82,10 @@ export function LogVisitModal({
   }, [initialFarmerId]);
 
   useEffect(() => {
-    if (open) {
-      let active = true;
-      const promise = captureDeviceGps(10000).then((res) => {
-        if (active && res.location) {
-          setGpsLocation(res.location);
-        }
-        return res.location;
-      });
-      gpsPromiseRef.current = promise;
-      return () => {
-        active = false;
-      };
-    }
+    if (open) return;
     setSubmitError(null);
     setSearchQuery('');
-    setGpsLocation(null);
-    gpsPromiseRef.current = null;
+    setLocationMissing(false);
     if (!initialFarmerId) {
       setFarmerId('');
     }
@@ -105,22 +93,7 @@ export function LogVisitModal({
 
   if (!open) return null;
 
-  const resolveBackgroundGps = async (): Promise<LatLng | null> => {
-    if (gpsLocation) return gpsLocation;
-    const pending = gpsPromiseRef.current;
-    if (pending) {
-      const waited = await Promise.race<LatLng | null>([
-        pending,
-        new Promise<LatLng | null>((resolve) => setTimeout(() => resolve(null), 3500)),
-      ]);
-      if (waited) return waited;
-    }
-    const retry = await captureDeviceGps(3500);
-    return retry.location;
-  };
-
-  const handlePunchIn = async (e: FormEvent) => {
-    e.preventDefault();
+  const punchIn = async (withoutLocation: boolean) => {
     setSubmitError(null);
     if (!hasActiveShift) {
       setSubmitError('Please start your day shift before punching in.');
@@ -151,12 +124,16 @@ export function LogVisitModal({
 
     setSubmitting(true);
     try {
-      const resolvedGps = await resolveBackgroundGps();
+      const gpsLocation = withoutLocation ? null : await gps.getLocation();
+      if (!gpsLocation && !withoutLocation) {
+        setLocationMissing(true);
+        return;
+      }
       await onPunchInVisit({
         farmerId: selectedFarmer.id,
         visitType,
         checkInTime: new Date().toISOString(),
-        gpsLocation: resolvedGps,
+        gpsLocation,
         plotsInspected: snapshots,
         notes: '',
       });
@@ -168,6 +145,11 @@ export function LogVisitModal({
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handlePunchIn = (e: FormEvent) => {
+    e.preventDefault();
+    void punchIn(false);
   };
 
   // Enforce Start Day before allowing any Visit Punch In
@@ -402,6 +384,12 @@ export function LogVisitModal({
             </select>
           </div>
 
+          <GpsStatus
+            gps={gps}
+            saving={submitting}
+            onSaveWithout={locationMissing ? () => void punchIn(true) : undefined}
+          />
+
           {submitError && (
             <p className="text-xs font-medium text-rose-700">{submitError}</p>
           )}
@@ -421,7 +409,13 @@ export function LogVisitModal({
               className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[44px] rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap"
             >
               <LogIn className="w-4 h-4" />
-              <span>{submitting ? 'Punching In...' : 'Punch In'}</span>
+              <span>
+                {!submitting
+                  ? 'Punch In'
+                  : gps.status === 'locating'
+                    ? 'Finding Location...'
+                    : 'Punching In...'}
+              </span>
             </button>
           </div>
         </form>

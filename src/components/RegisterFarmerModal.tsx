@@ -1,4 +1,4 @@
-import {useEffect, useRef, useState, type FormEvent} from 'react';
+import {useEffect, useState, type FormEvent} from 'react';
 import {Plus, Trash2, UserPlus} from 'lucide-react';
 import {
   EXPORT_GRADE_OPTIONS,
@@ -11,9 +11,10 @@ import {
 } from '../types/fieldForce';
 import {
   addDaysToIsoDate,
-  captureDeviceGps,
   daysBetween,
 } from '../utils/formatters';
+import {useGpsCapture} from '../utils/location';
+import {GpsStatus} from './GpsStatus';
 
 interface RegisterFarmerModalProps {
   open: boolean;
@@ -75,28 +76,14 @@ export function RegisterFarmerModal({
   const [newPlots, setNewPlots] = useState<Omit<VineyardPlot, 'id'>[]>([
     createDefaultPlot(1),
   ]);
-  const [gpsLocation, setGpsLocation] = useState<LatLng | null>(null);
-  const gpsPromiseRef = useRef<Promise<LatLng | null> | null>(null);
+  const gps = useGpsCapture(open);
+  const [locationMissing, setLocationMissing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (open) {
-      let active = true;
-      setSubmitError(null);
-      const promise = captureDeviceGps(10000).then((res) => {
-        if (active && res.location) {
-          setGpsLocation(res.location);
-        }
-        return res.location;
-      });
-      gpsPromiseRef.current = promise;
-      return () => {
-        active = false;
-      };
-    }
-    setGpsLocation(null);
-    gpsPromiseRef.current = null;
+    setSubmitError(null);
+    setLocationMissing(false);
   }, [open]);
 
   if (!open) return null;
@@ -106,8 +93,7 @@ export function RegisterFarmerModal({
     setNewPlots((prev) => [...prev, createDefaultPlot(nextIdx)]);
   };
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
+  const saveFarmer = async (withoutLocation: boolean) => {
     setSubmitError(null);
     if (!farmerName.trim() || !mobile.trim() || newPlots.length === 0) {
       setSubmitError('Please enter farmer name, mobile number, and at least one plot.');
@@ -115,15 +101,10 @@ export function RegisterFarmerModal({
     }
     setSubmitting(true);
     try {
-      let resolvedGps = gpsLocation;
-      if (!resolvedGps && gpsPromiseRef.current) {
-        resolvedGps = await Promise.race<LatLng | null>([
-          gpsPromiseRef.current,
-          new Promise<LatLng | null>((resolve) => setTimeout(() => resolve(null), 3500)),
-        ]);
-      }
-      if (!resolvedGps) {
-        resolvedGps = (await captureDeviceGps(3500)).location;
+      const gpsLocation = withoutLocation ? null : await gps.getLocation();
+      if (!gpsLocation && !withoutLocation) {
+        setLocationMissing(true);
+        return;
       }
       const created = await onCreateFarmer({
         farmerName: farmerName.trim(),
@@ -132,14 +113,13 @@ export function RegisterFarmerModal({
         taluka: taluka.trim(),
         district: district.trim(),
         soilType,
-        gpsLocation: resolvedGps,
+        gpsLocation,
         plots: newPlots,
       });
 
       setFarmerName('');
       setMobile('');
       setVillage('');
-      setGpsLocation(null);
       setNewPlots([createDefaultPlot(1)]);
       if (onRegistered) {
         onRegistered(created);
@@ -153,6 +133,11 @@ export function RegisterFarmerModal({
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void saveFarmer(false);
   };
 
   return (
@@ -646,6 +631,12 @@ export function RegisterFarmerModal({
             </div>
           </div>
 
+          <GpsStatus
+            gps={gps}
+            saving={submitting}
+            onSaveWithout={locationMissing ? () => void saveFarmer(true) : undefined}
+          />
+
           {submitError && (
             <p className="text-xs font-medium text-rose-700">{submitError}</p>
           )}
@@ -663,7 +654,11 @@ export function RegisterFarmerModal({
               disabled={submitting}
               className="px-5 py-2.5 min-h-[42px] rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-medium cursor-pointer disabled:opacity-50"
             >
-              {submitting ? 'Saving...' : 'Save Farmer & Plots'}
+              {!submitting
+                ? 'Save Farmer & Plots'
+                : gps.status === 'locating'
+                  ? 'Finding Location...'
+                  : 'Saving...'}
             </button>
           </div>
         </form>

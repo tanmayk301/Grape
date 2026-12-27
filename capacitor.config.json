@@ -2,6 +2,7 @@
   "appId": "com.vitiforce.fieldforce",
   "appName": "VitiForce",
   "webDir": "dist",
+  "includePlugins": ["@capacitor/geolocation"],
   "server": {
     "url": "https://REPLACE_WITH_PUBLISHED_URL",
     "androidScheme": "https",

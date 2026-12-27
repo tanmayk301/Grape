@@ -39,10 +39,10 @@ import {
   type OfflineAction,
 } from './utils/offlineSync';
 import {
-  captureDeviceGps,
   createClientId,
   getIstDateString,
 } from './utils/formatters';
+import {captureDeviceGps} from './utils/location';
 import {AlertTriangle, RefreshCw, WifiOff, X} from 'lucide-react';
 import {TopBar, type AppTab} from './components/TopBar';
 import {OverviewView} from './components/OverviewView';
@@ -858,6 +858,7 @@ export default function App() {
         soilType?: SoilType;
         addPlot?: Omit<VineyardPlot, 'id'>;
         updatePlot?: VineyardPlot;
+        gpsLocation?: LatLng;
       }
     ) => {
       if (!currentUser) return;
@@ -922,6 +923,7 @@ export default function App() {
             return {
               ...f,
               soilType: payload.soilType || f.soilType,
+              gpsLocation: payload.gpsLocation || f.gpsLocation,
               plots: nextPlots,
             };
           }),
@@ -1129,7 +1131,7 @@ export default function App() {
       const outIso = new Date().toISOString();
       let gpsLocation: LatLng | null | undefined = details?.gpsLocation;
       if (gpsLocation === undefined) {
-        const result = await captureDeviceGps(4500);
+        const result = await captureDeviceGps();
         gpsLocation = result.location;
       }
 

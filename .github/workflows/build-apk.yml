@@ -58,7 +58,7 @@ jobs:
         run: npm run build
 
       - name: Install Capacitor Android packages
-        run: npm install --no-save @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+        run: npm install --no-save @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/geolocation@6
 
       - name: Generate Android project
         run: |

@@ -83,42 +83,6 @@ export function formatGpsText(loc?: LatLng | null, decimals = 5): string {
   return coords;
 }
 
-export function captureDeviceGps(
-  timeoutMs = 10000
-): Promise<{location: LatLng | null; error?: string}> {
-  return new Promise((resolve) => {
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      resolve({location: null, error: 'GPS not available on this device.'});
-      return;
-    }
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const lat = Number(pos.coords.latitude.toFixed(6));
-        const lng = Number(pos.coords.longitude.toFixed(6));
-        const accuracy =
-          typeof pos.coords.accuracy === 'number' && Number.isFinite(pos.coords.accuracy)
-            ? Math.round(pos.coords.accuracy)
-            : undefined;
-        if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) {
-          resolve({location: null, error: 'GPS returned an invalid location.'});
-          return;
-        }
-        resolve({location: {lat, lng, accuracy}});
-      },
-      (err) => {
-        const msg =
-          err.code === 1
-            ? 'Location permission denied. Allow GPS access in phone settings.'
-            : err.code === 3
-            ? 'GPS signal timed out. Try moving outdoors.'
-            : 'GPS signal unavailable right now.';
-        resolve({location: null, error: msg});
-      },
-      {enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 15000}
-    );
-  });
-}
-
 export function createClientId(prefix: string): string {
   const rand =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'

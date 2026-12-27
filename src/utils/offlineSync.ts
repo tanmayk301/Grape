@@ -85,6 +85,7 @@ export type OfflineAction =
           soilType?: SoilType;
           addPlot?: Omit<VineyardPlot, 'id'> & {id?: string};
           updatePlot?: VineyardPlot;
+          gpsLocation?: LatLng;
         };
       };
     }
