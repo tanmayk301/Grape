@@ -23,7 +23,6 @@ import type {
   SheetWebhookConfig,
 } from '../types/fieldForce';
 import {
-  captureDeviceGps,
   compressImageFileToDataUrl,
   formatIstDateTime,
   formatIstTime,
@@ -33,6 +32,8 @@ import {
 } from '../utils/formatters';
 import {getOfficerAvatar} from '../utils/officerAvatars';
 import {SheetSetupModal} from './SheetSetupModal';
+import {useGpsCapture} from '../utils/location';
+import {GpsStatus} from './GpsStatus';
 import type {AppTab} from './TopBar';
 
 interface OverviewViewProps {
@@ -117,6 +118,9 @@ export function OverviewView({
   );
   const [shiftError, setShiftError] = useState<string | null>(null);
   const [submittingShift, setSubmittingShift] = useState(false);
+  // Look for the location as soon as the odometer photo is attached
+  const gps = useGpsCapture(Boolean(activeShift ? endPhotoDataUrl : startPhotoDataUrl));
+  const [locationMissing, setLocationMissing] = useState(false);
 
   const [previewModalPhoto, setPreviewModalPhoto] = useState<{
     title: string;
@@ -209,8 +213,12 @@ export function OverviewView({
     }
   };
 
-  const handleStartDaySubmit = async (e: FormEvent) => {
+  const handleStartDaySubmit = (e: FormEvent) => {
     e.preventDefault();
+    void submitStartDay(false);
+  };
+
+  const submitStartDay = async (withoutLocation: boolean) => {
     setShiftError(null);
     if (!startKmInput.trim()) {
       setShiftError('Enter your starting odometer KM reading.');
@@ -227,12 +235,17 @@ export function OverviewView({
     }
     setSubmittingShift(true);
     try {
-      const gpsResult = await captureDeviceGps(4500);
+      const gpsLocation = withoutLocation ? null : await gps.getLocation();
+      if (!gpsLocation && !withoutLocation) {
+        setLocationMissing(true);
+        return;
+      }
       await onStartDay({
         startKm: km,
         startPhotoDataUrl,
-        gpsLocation: gpsResult.location,
+        gpsLocation,
       });
+      setLocationMissing(false);
       setStartKmInput('');
       setEndKmInput('');
       setStartPhotoDataUrl(undefined);
@@ -243,19 +256,28 @@ export function OverviewView({
     }
   };
 
-  const submitEndDay = async (km: number, confirmedHighDistance: boolean) => {
+  const submitEndDay = async (
+    km: number,
+    confirmedHighDistance: boolean,
+    withoutLocation: boolean
+  ) => {
     if (!activeShift) return;
     setSubmittingShift(true);
     setShiftError(null);
     try {
-      const gpsResult = await captureDeviceGps(4500);
+      const gpsLocation = withoutLocation ? null : await gps.getLocation();
+      if (!gpsLocation && !withoutLocation) {
+        setLocationMissing(true);
+        return;
+      }
       await onEndDay({
         shiftId: activeShift.id,
         endKm: km,
         endPhotoDataUrl,
-        gpsLocation: gpsResult.location,
+        gpsLocation,
         confirmedHighDistance,
       });
+      setLocationMissing(false);
       setEndKmInput('');
       setEndPhotoDataUrl(undefined);
       setHighDistanceConfirmKm(null);
@@ -266,8 +288,12 @@ export function OverviewView({
     }
   };
 
-  const handleEndDaySubmit = async (e: FormEvent) => {
+  const handleEndDaySubmit = (e: FormEvent) => {
     e.preventDefault();
+    void checkAndEndDay(false);
+  };
+
+  const checkAndEndDay = async (withoutLocation: boolean) => {
     if (!activeShift) return;
     setShiftError(null);
     if (!endKmInput.trim()) {
@@ -286,11 +312,13 @@ export function OverviewView({
       return;
     }
     const distance = Math.round(km) - activeShift.startKm;
-    if (distance > HIGH_DISTANCE_THRESHOLD_KM) {
+    // Once the warning for this reading is showing, continuing confirms it
+    const confirmed = highDistanceConfirmKm === km && withoutLocation;
+    if (distance > HIGH_DISTANCE_THRESHOLD_KM && !confirmed) {
       setHighDistanceConfirmKm(km);
       return;
     }
-    await submitEndDay(km, false);
+    await submitEndDay(km, confirmed, withoutLocation);
   };
 
   const handlePunchOut = async (visitId: string) => {
@@ -542,7 +570,7 @@ export function OverviewView({
                     <button
                       type="button"
                       disabled={submittingShift}
-                      onClick={() => void submitEndDay(highDistanceConfirmKm, true)}
+                      onClick={() => void submitEndDay(highDistanceConfirmKm, true, false)}
                       className="px-3.5 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold cursor-pointer"
                     >
                       Yes, Confirm &amp; End Day
@@ -625,6 +653,18 @@ export function OverviewView({
               </div>
             </form>
           )}
+
+          <div className="mt-3">
+            <GpsStatus
+              gps={gps}
+              saving={submittingShift}
+              onSaveWithout={
+                locationMissing
+                  ? () => void (activeShift ? checkAndEndDay(true) : submitStartDay(true))
+                  : undefined
+              }
+            />
+          </div>
 
           {shiftError && (
             <p className="mt-3 text-xs text-rose-700 font-medium">{shiftError}</p>

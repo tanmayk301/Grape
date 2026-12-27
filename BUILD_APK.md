@@ -66,6 +66,7 @@ Open your GitHub repository → **Settings → Secrets and variables → Actions
 ## 5. Offline behavior & permissions
 
 - **Camera, photo upload, GPS, and network permissions** are added automatically to `AndroidManifest.xml`.
+- **Location** uses Google's location service through the `@capacitor/geolocation` plugin (added by the workflow and listed under `includePlugins` in `capacitor.config.json`). Older APKs without it fall back to the slower built-in location.
 - While online once, the PWA service worker caches the app shell so reopening offline works and keeps staff signed in for up to **7 days**.
 - Unsynced offline shifts, farmers, visits, expenses, and photos stay in **IndexedDB** on the phone and sync when network returns.
 - If the app is launched without network before its first online load, Capacitor displays the bundled `offline.html` fallback screen with a **Try Again** button.

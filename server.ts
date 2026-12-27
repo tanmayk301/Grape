@@ -2355,6 +2355,8 @@ async function createApp() {
           if (body.mobile?.trim()) farmer.mobile = body.mobile.trim();
           if (body.village?.trim()) farmer.village = body.village.trim();
           if (body.soilType) farmer.soilType = body.soilType;
+          // An invalid or missing location never clears the saved one
+          farmer.gpsLocation = normalizeGps(body.gpsLocation) || farmer.gpsLocation;
 
           const nextPlots = [...(farmer.plots || [])];
 

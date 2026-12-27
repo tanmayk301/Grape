@@ -12,11 +12,12 @@ import {
 } from '../types/fieldForce';
 import {
   addDaysToIsoDate,
-  captureDeviceGps,
   compressImageFileToDataUrl,
   daysBetween,
   formatIstTime,
 } from '../utils/formatters';
+import {useGpsCapture} from '../utils/location';
+import {GpsStatus} from './GpsStatus';
 
 interface ActiveVisitScreenProps {
   visit: FarmerVisit;
@@ -78,7 +79,9 @@ export function ActiveVisitScreen({
   const [photoFileName, setPhotoFileName] = useState<string | undefined>(
     visit.photoFileName
   );
-  const [gpsLocation, setGpsLocation] = useState(visit.gpsLocation);
+  // The Punch In location is kept. Only look again when it is missing.
+  const gps = useGpsCapture(!visit.gpsLocation);
+  const [locationMissing, setLocationMissing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -122,7 +125,7 @@ export function ActiveVisitScreen({
     setNotes(visit.notes || '');
     setPhotoDataUrl(visit.photoDataUrl);
     setPhotoFileName(visit.photoFileName);
-    setGpsLocation(visit.gpsLocation);
+    setLocationMissing(false);
   }, [visit.id]);
 
   const includedSnapshots = useMemo(
@@ -174,8 +177,7 @@ export function ActiveVisitScreen({
     });
   };
 
-  const handlePunchOutSubmit = async (e: FormEvent) => {
-    e.preventDefault();
+  const punchOut = async (withoutLocation: boolean) => {
     setErrorMsg(null);
     if (includedSnapshots.length === 0) {
       setErrorMsg('Please keep at least one inspected plot selected before closing.');
@@ -183,16 +185,19 @@ export function ActiveVisitScreen({
     }
     setSubmitting(true);
     try {
-      let resolvedGps = gpsLocation;
-      if (!resolvedGps) {
-        resolvedGps = (await captureDeviceGps(3500)).location;
+      const gpsLocation =
+        visit.gpsLocation ?? (withoutLocation ? null : await gps.getLocation());
+      if (!gpsLocation && !withoutLocation) {
+        setLocationMissing(true);
+        setSubmitting(false);
+        return;
       }
       await onPunchOut(visit.id, {
         notes,
         photoDataUrl,
         photoFileName,
         plotsInspected: includedSnapshots,
-        gpsLocation: resolvedGps,
+        gpsLocation,
       });
     } catch (err) {
       setErrorMsg(
@@ -200,6 +205,11 @@ export function ActiveVisitScreen({
       );
       setSubmitting(false);
     }
+  };
+
+  const handlePunchOutSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void punchOut(false);
   };
 
   const punchInFormatted = formatIstTime(visit.checkInTime);
@@ -582,6 +592,14 @@ export function ActiveVisitScreen({
             </p>
           </section>
 
+          {!visit.gpsLocation && (
+            <GpsStatus
+              gps={gps}
+              saving={submitting}
+              onSaveWithout={locationMissing ? () => void punchOut(true) : undefined}
+            />
+          )}
+
           {errorMsg && (
             <p className="text-xs font-medium text-rose-700">{errorMsg}</p>
           )}
@@ -594,7 +612,11 @@ export function ActiveVisitScreen({
           >
             <LogOut className="w-4 h-4" />
             <span>
-              {submitting ? 'Closing Visit...' : 'Punch Out & Close Visit'}
+              {!submitting
+                ? 'Punch Out & Close Visit'
+                : gps.status === 'locating'
+                  ? 'Finding Location...'
+                  : 'Closing Visit...'}
             </span>
           </button>
         </form>
