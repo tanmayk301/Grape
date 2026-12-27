@@ -2,6 +2,8 @@ import {useMemo, useState, type FormEvent} from 'react';
 import {Calendar, Edit3, Plus, Search, UserPlus} from 'lucide-react';
 import {
   EXPORT_GRADE_OPTIONS,
+  VARIETY_OPTIONS,
+  optionsWithCurrent,
   type ExportGrade,
   type Farmer,
   type GrowthStage,
@@ -26,16 +28,6 @@ interface FarmerRegistryViewProps {
   ) => Promise<void>;
   onLogVisitForFarmer: (farmerId: string) => void;
 }
-
-const VARIETY_OPTIONS = [
-  'Thompson Seedless',
-  'Sharad Seedless',
-  'Sonaka',
-  'Crimson Seedless',
-  'Flame Seedless',
-  'Jumbo Black',
-  'Manik Chaman',
-];
 
 const SOIL_TYPE_OPTIONS: SoilType[] = [
   'Medium Black Loam',
@@ -212,9 +204,8 @@ export function FarmerRegistryView({
             My Farmers &amp; Vineyard Plots
           </h2>
           <p className="text-sm text-slate-600 mt-0.5">
-            Plot-wise vineyard records with separate grape variety and export grade (EU Grade,
-            Africa Grade, Russia Grade, Middle East Grade), soil type, plantation age, and
-            expected yields.
+            Plot-wise vineyard records with separate grape variety and export grade, soil type,
+            plantation age, and expected yields.
           </p>
         </div>
 
@@ -906,7 +897,7 @@ export function FarmerRegistryView({
                     }
                     className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
                   >
-                    {VARIETY_OPTIONS.map((v) => (
+                    {optionsWithCurrent(VARIETY_OPTIONS, editingPlot.plot.varietyName).map((v) => (
                       <option key={v} value={v}>
                         {v}
                       </option>
@@ -930,7 +921,7 @@ export function FarmerRegistryView({
                     }
                     className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
                   >
-                    {EXPORT_GRADE_OPTIONS.map((g) => (
+                    {optionsWithCurrent(EXPORT_GRADE_OPTIONS, editingPlot.plot.exportGrade).map((g) => (
                       <option key={g} value={g}>
                         {g}
                       </option>

@@ -2,6 +2,7 @@ import {useEffect, useRef, useState, type FormEvent} from 'react';
 import {Plus, Trash2, UserPlus} from 'lucide-react';
 import {
   EXPORT_GRADE_OPTIONS,
+  VARIETY_OPTIONS,
   type ExportGrade,
   type Farmer,
   type LatLng,
@@ -29,16 +30,6 @@ interface RegisterFarmerModalProps {
   }) => Promise<Farmer>;
   onRegistered?: (farmer: Farmer) => void;
 }
-
-const VARIETY_OPTIONS = [
-  'Thompson Seedless',
-  'Sharad Seedless',
-  'Sonaka',
-  'Crimson Seedless',
-  'Flame Seedless',
-  'Jumbo Black',
-  'Manik Chaman',
-];
 
 const SOIL_TYPE_OPTIONS: SoilType[] = [
   'Medium Black Loam',

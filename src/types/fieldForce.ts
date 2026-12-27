@@ -7,16 +7,46 @@ export type GrowthStage =
 
 export type ExportGrade =
   | 'EU Grade'
-  | 'Africa Grade'
+  | 'UK/Canada Grade'
   | 'Russia Grade'
-  | 'Middle East Grade';
+  | 'Middle East Grade'
+  | 'China Grade'
+  | 'Local Grade'
+  // No longer offered, but older plots and visits may still have it.
+  | 'Africa Grade';
 
 export const EXPORT_GRADE_OPTIONS: ExportGrade[] = [
   'EU Grade',
-  'Africa Grade',
+  'UK/Canada Grade',
   'Russia Grade',
   'Middle East Grade',
+  'China Grade',
+  'Local Grade',
 ];
+
+export const VARIETY_OPTIONS = [
+  'Thompson Seedless',
+  'Sharad Seedless',
+  'Sonaka',
+  'Crimson Seedless',
+  'Flame Seedless',
+  'Jumbo Black',
+  'Manik Chaman',
+  'RK',
+  'Chopde Seedless',
+  'Sudhakar',
+  'SSH',
+  'Anushka',
+  'ARRA 35',
+  'ARRA 36',
+  'Allison',
+  'Other Patented Variety',
+];
+
+/** Keeps a record's saved value selectable even if it is no longer offered. */
+export function optionsWithCurrent<T extends string>(options: T[], current: T): T[] {
+  return !current || options.includes(current) ? options : [...options, current];
+}
 
 export type VisitType =
   | 'Deal Finalization / Negotiation'
@@ -64,6 +94,8 @@ export interface UserAccount {
   mobile: string;
   email?: string;
   role: UserRole;
+  /** Shown instead of the role. Has no effect on permissions. */
+  jobTitle?: string;
   zone: string;
   petrolRatePerKm: number;
   active: boolean;
@@ -128,6 +160,7 @@ export interface FieldOfficerProfile {
   id: string;
   name: string;
   role: string;
+  jobTitle?: string;
   mobile: string;
   zone: string;
   status: OfficerStatus;

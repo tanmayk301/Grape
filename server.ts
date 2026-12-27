@@ -25,6 +25,7 @@ import type {
   UserRole,
   VineyardPlot,
 } from './src/types/fieldForce.ts';
+import {EXPORT_GRADE_OPTIONS} from './src/types/fieldForce.ts';
 
 dotenv.config();
 
@@ -271,6 +272,9 @@ function normalizeGps(raw?: unknown): LatLng | null {
 
 function normalizeExportGrade(raw?: unknown): ExportGrade {
   const s = String(raw || '').trim();
+  const offered = EXPORT_GRADE_OPTIONS.find((g) => g === s);
+  if (offered) return offered;
+  // No longer offered, but kept on older records.
   if (s === 'Africa Grade') return 'Africa Grade';
   if (s === 'Russia Grade' || s === 'Domestic / Grade B') return 'Russia Grade';
   if (s === 'Middle East Grade' || s === 'Middle East Grade A') {
@@ -383,6 +387,7 @@ function sanitizeUser(user: StoredUser): UserAccount {
     mobile: user.mobile,
     email: user.email,
     role: user.role,
+    jobTitle: user.jobTitle || undefined,
     zone: user.zone,
     petrolRatePerKm: Number(user.petrolRatePerKm) || 4.5,
     active: Boolean(user.active),
@@ -931,6 +936,7 @@ function buildProfile(user: StoredUser, onShift: boolean): FieldOfficerProfile {
     id: user.id,
     name: user.name,
     role: user.role,
+    jobTitle: user.jobTitle || undefined,
     mobile: user.mobile,
     zone: user.zone,
     status: onShift ? 'In Field' : 'Off Duty',
@@ -3233,13 +3239,14 @@ async function createApp() {
           return res.status(404).json({error: 'User not found.'});
         }
 
-        const {name, mobile, zone, role, active, petrolRatePerKm} = (req.body || {}) as {
+        const {name, mobile, zone, role, active, petrolRatePerKm, jobTitle} = (req.body || {}) as {
           name?: string;
           mobile?: string;
           zone?: string;
           role?: UserRole;
           active?: boolean;
           petrolRatePerKm?: number;
+          jobTitle?: string;
         };
 
         const patch: Partial<StoredUser> = {};
@@ -3249,6 +3256,9 @@ async function createApp() {
         if (typeof petrolRatePerKm === 'number' && petrolRatePerKm > 0) {
           patch.petrolRatePerKm = Number(petrolRatePerKm.toFixed(2));
         }
+
+        // An empty job title goes back to showing the role.
+        if (typeof jobTitle === 'string') patch.jobTitle = jobTitle.trim().slice(0, 60);
 
         let shouldRevoke = false;
         if (userId !== req.authUser!.id) {

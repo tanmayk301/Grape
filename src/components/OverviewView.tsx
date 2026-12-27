@@ -370,7 +370,7 @@ export function OverviewView({
               {profile.name}
             </h1>
             <p className="text-xs text-slate-600 mt-0.5">
-              {profile.role} · {profile.zone} ·{' '}
+              {profile.jobTitle || profile.role} · {profile.zone} ·{' '}
               <span className="font-mono tabular-nums">{profile.mobile}</span>
             </p>
           </div>
